@@ -17,6 +17,7 @@ export interface IListName {
   loanFileMapping: string;
   loanFolderRequest: string;
   loanActivityLog: string;
+  tagRequest: string;
 }
 
 export interface IFlags {
@@ -105,6 +106,8 @@ export interface ILoanRecord {
   serverRelativeUrl: string;
   type?: string;
   isHyperlink?: boolean;
+  /** Physical folder that also has a LoanFileMapping hyperlink row. */
+  hasHyperlinkMapping?: boolean;
   mappingId?: number;
 }
 

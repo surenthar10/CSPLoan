@@ -35,19 +35,37 @@ export const groupNames: IGroups = {
 };
 export const listNames: IListName = {
   sponsors: "Sponsors",
-  loan: "Test CSP Loan Files",
+  // loan: "Test CSP Loan Files",
   loanFileMapping: "LoanFileMapping",
   loanFolderRequest: "LoanFolderRequests",
   loanActivityLog: "LoanActivityLog",
-  // loan: "CSP Loan Files",
+  tagRequest: "TagRequest",
+  loan: "CSP Loan Files",
 };
 
 export const managedMetadataFields = {
   tags: "Tags",
-  assetManagement: "Asset_x0020_management",
+  // assetManagement: "Asset_x0020_management",
+  assetManagement: "AssetManagement",
   legal: "Legal",
   servicing: "Servicing",
 } as const;
+
+export const tagRequestFields = {
+  title: "Title",
+  tagTypes: "TagTypes",
+  requestStatus: "RequestStatus",
+  requestBy: "RequestBy",
+  requestById: "RequestById",
+} as const;
+
+export const TAG_REQUEST_TYPE_OPTIONS = [
+  { label: "Asset Management", value: "Asset Management" },
+  { label: "Legal", value: "Legal" },
+  { label: "Servicing", value: "Servicing" },
+] as const;
+
+export const TAG_REQUEST_DEFAULT_STATUS = "Pending";
 
 export const loanLibraryFields = {
   sponsorName: "SponsorName",

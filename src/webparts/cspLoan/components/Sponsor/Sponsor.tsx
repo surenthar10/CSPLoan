@@ -3,7 +3,8 @@
 /* eslint-disable @typescript-eslint/no-use-before-define */
 import { sp } from "@pnp/sp/presets/all";
 import * as React from "react";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import * as ReactDOM from "react-dom";
 import {
   IDialogDetails,
   ILoanRecord,
@@ -22,16 +23,14 @@ import { InputText } from "primereact/inputtext";
 import { Button } from "primereact/button";
 import { DataTable } from "primereact/datatable";
 import { Column } from "primereact/column";
-import { Dialog } from "primereact/dialog";
 import { InputTextarea } from "primereact/inputtextarea";
 import { addItem, updateItem } from "../../assets/Config/function";
 import Loader from "../Loader/Loader";
 import styles from "./Sponsor.module.scss";
 import { MultiSelect } from "primereact/multiselect";
+import { PrimeReactProvider } from "primereact/api";
 import { useSelector } from "react-redux";
 
-// ─── Avatar color palette (one color for all avatars) ─────────────────────────
-const AVATAR_COLOR = "#4f46e5";
 let updatedLoans: ILoanRecord[] = [];
 // ─── Default empty state values ───────────────────────────────────────────────
 const EMPTY_SPONSOR: ISponsorRecord = {
@@ -66,6 +65,7 @@ const EMPTY_DIALOG: IDialogDetails = {
   data: EMPTY_SPONSOR,
   type: flags.empty,
 };
+
 const Sponsor = () => {
   const _loanDetails: ILoanRecord[] = useSelector(
     (e: any) => e.MainSPContext.loanDetails,
@@ -79,10 +79,40 @@ const Sponsor = () => {
   const [dialog, setDialog] = useState<IDialogDetails>(EMPTY_DIALOG);
   const [selectedLoans, setselectedLoans] = useState<ILoanRecord[]>([]);
 
+  // Loans available to associate (unassigned, or locally disassociated in this edit).
+  const availableLoanOptions = useMemo(() => {
+    const activeLinkedIds = new Set(
+      (dialog.data.loans || [])
+        .filter((loan: ILoanRecord) => loan.type !== "delete")
+        .map((loan: ILoanRecord) => loan.id),
+    );
+    const source = (_loanDetails?.length ? _loanDetails : updatedLoans) || [];
+    return source.filter((loan: ILoanRecord) => {
+      if (!loan?.id || activeLinkedIds.has(loan.id)) return false;
+      const hasSponsor = !!(loan.sponsor && loan.sponsor.id);
+      if (!hasSponsor) return true;
+      // Allow loans marked delete in this dialog (pending disassociate).
+      return (dialog.data.loans || []).some(
+        (item: ILoanRecord) =>
+          item.id === loan.id && item.type === "delete",
+      );
+    });
+  }, [_loanDetails, dialog.data.loans]);
+
   const closeDialog = (): void => {
     setDialog(EMPTY_DIALOG);
     setselectedLoans([]);
   };
+
+  // Close on Escape while a sponsor modal is open.
+  useEffect(() => {
+    if (!dialog.condition) return undefined;
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === "Escape") closeDialog();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [dialog.condition]);
 
   const openEditDialog = (rowData: ISponsorRecord): void => {
     setselectedLoans([]);
@@ -140,7 +170,6 @@ const Sponsor = () => {
         );
       setSponsorList(sponsorArray);
       setSponsorFilterData(sponsorArray);
-      setLoader(false);
       if (type === "New")
         toastFunc("success", "Success", "Sponsor created successfully");
       if (type === "Update")
@@ -149,6 +178,8 @@ const Sponsor = () => {
         toastFunc("success", "Success", "Sponsor deleted successfully");
     } catch (error) {
       console.error("getSponsorData error:", error);
+    } finally {
+      setLoader(false);
     }
   };
   // ─── Search sponsors by name or description ────────────────────────────────
@@ -190,9 +221,10 @@ const Sponsor = () => {
     };
     const response = await addItem(listNames.sponsors, payload, "addSponsor");
     if (response) {
-      closeDialog();
       await refreshData("New");
+      return;
     }
+    setLoader(false);
   };
   // Run async tasks with a fixed concurrency limit.
   const runWithConcurrency = async <T,>(
@@ -424,9 +456,10 @@ const Sponsor = () => {
         await updateSponsorAssociation(associationGroups);
       }
 
-      closeDialog();
       await refreshData(isDelete ? "Delete" : "Update");
+      return;
     }
+    setLoader(false);
   };
   // ─── Validate form and trigger add or update ──────────────────────────────
   const sponsorValidation = async (): Promise<void> => {
@@ -454,21 +487,33 @@ const Sponsor = () => {
       return;
     }
 
+    // Capture payload then close popup immediately so it never sits over the loader.
+    const currentDialog = { ...dialog, data: { ...dialog.data } };
+    closeDialog();
     setLoader(true);
 
-    if (dialog.type === flags.add) {
-      await addSponsor(dialog);
-    } else {
-      await updateSponsor(dialog, false);
+    try {
+      if (currentDialog.type === flags.add) {
+        await addSponsor(currentDialog);
+      } else {
+        await updateSponsor(currentDialog, false);
+      }
+    } catch (error) {
+      console.error("sponsorValidation error:", error);
+      setLoader(false);
     }
   };
-  // ─── Get first + last initials from a full name ───────────────────────────
-  const getInitials = (name: string): string => {
-    if (!name) return "?";
-    const parts = name.trim().split(" ");
-    return parts.length >= 2
-      ? `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase()
-      : name.slice(0, 2).toUpperCase();
+
+  const confirmDeleteSponsor = async (): Promise<void> => {
+    const currentDialog = { ...dialog, data: { ...dialog.data } };
+    closeDialog();
+    setLoader(true);
+    try {
+      await updateSponsor(currentDialog, true);
+    } catch (error) {
+      console.error("confirmDeleteSponsor error:", error);
+      setLoader(false);
+    }
   };
   // ─── Column: truncated description with tooltip ───────────────────────────
   const descriptionTemplate = (rowData: ISponsorRecord): React.ReactElement => (
@@ -485,20 +530,14 @@ const Sponsor = () => {
       {rowData?.description || "-"}
     </div>
   );
-  // ─── Column: avatar circle with initials + author name ────────────────────
+  // ─── Column: author display name ──────────────────────────────────────────
   const createdByBodyTemplate = (
     rowData: ISponsorRecord,
   ): React.ReactElement => {
     const name = rowData.createdby ?? "";
     return (
-      <div className={styles.createdByCell}>
-        <span
-          className={styles.avatar}
-          style={{ backgroundColor: AVATAR_COLOR }}
-        >
-          {getInitials(name)}
-        </span>
-        <span className={styles.createdByName}>{name}</span>
+      <div className={styles.createdByCell} title={name}>
+        <span className={styles.createdByName}>{name || "—"}</span>
       </div>
     );
   };
@@ -623,6 +662,8 @@ const Sponsor = () => {
               icon="pi pi-refresh"
               className={styles.refreshBtn}
               onClick={() => refreshData("Refresh")}
+              title="Refresh"
+              aria-label="Refresh"
             />
             <Button
               label="New Sponsor"
@@ -692,191 +733,283 @@ const Sponsor = () => {
               />
             </DataTable>
           </div>
-          {/* ── Add / Edit dialog ── */}
-          <Dialog
-            visible={dialog.condition && dialog.type !== flags.delete}
-            className={styles.sponsorDialog}
-            style={{
-              width: dialog.type === flags.edit ? "560px" : "560px",
+        </div>
+      )}
+
+      {/* Custom body portal — avoids PrimeReact mask painting a white sheet over SP left nav */}
+      {dialog.condition &&
+        dialog.type !== flags.delete &&
+        typeof document !== "undefined" &&
+        ReactDOM.createPortal(
+          <PrimeReactProvider
+            value={{
+              hideOverlaysOnDocumentScrolling: false,
+              autoZIndex: true,
+              zIndex: {
+                modal: 1100000,
+                overlay: 1100000,
+                menu: 1100000,
+                tooltip: 1100100,
+              },
             }}
-            onHide={closeDialog}
-            showCloseIcon={false}
-            showHeader={false}
-            draggable={false}
-            modal
           >
-            <div className={styles.sponsorDialogHeader}>
-              <h3 className={styles.sponsorDialogTitle}>
-                {dialog.type === flags.add ? actions.add : actions.edit} Sponsor
-              </h3>
-              {dialog.type === flags.edit && (
-                <p className={styles.sponsorDialogSubtitle}>
-                  Update details and manage loan associations
-                </p>
-              )}
-            </div>
-
-            <div className={styles.sponsorDialogBody}>
-              <div className={styles.sponsorField}>
-                <label className={styles.sponsorFieldLabel}>
-                  Sponsor <span className={styles.required}>*</span>
-                </label>
-                <InputText
-                  className={`singlelineText ${styles.sponsorInput}`}
-                  placeholder="Enter sponsor"
-                  value={dialog.data.sponsor}
-                  onChange={(e) => onChangeHandler("sponsor", e.target.value)}
-                />
+          <div
+            className={styles.sponsorOverlay}
+            role="presentation"
+            onMouseDown={(e) => {
+              const target = e.target as Element | null;
+              if (
+                target?.closest?.(
+                  ".p-multiselect-panel, .p-dropdown-panel, .p-connected-overlay",
+                )
+              ) {
+                return;
+              }
+              if (e.target === e.currentTarget) closeDialog();
+            }}
+          >
+            <div
+              className={styles.sponsorModal}
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="sponsor-dialog-title"
+              onMouseDown={(e) => e.stopPropagation()}
+            >
+              <div className={styles.sponsorDialogHeader}>
+                <h3
+                  id="sponsor-dialog-title"
+                  className={styles.sponsorDialogTitle}
+                >
+                  {dialog.type === flags.add ? actions.add : actions.edit}{" "}
+                  Sponsor
+                </h3>
+                {dialog.type === flags.edit && (
+                  <p className={styles.sponsorDialogSubtitle}>
+                    Update details and manage loan associations
+                  </p>
+                )}
               </div>
 
-              <div className={styles.sponsorField}>
-                <label className={styles.sponsorFieldLabel}>Description</label>
-                <InputTextarea
-                  className={`singlelineText ${styles.sponsorTextarea}`}
-                  placeholder="Enter description"
-                  value={dialog.data.description}
-                  onChange={(e) =>
-                    onChangeHandler("description", e.target.value)
-                  }
-                />
-              </div>
-
-              {dialog.type === flags.edit && (
+              <div className={styles.sponsorDialogBody}>
                 <div className={styles.sponsorField}>
                   <label className={styles.sponsorFieldLabel}>
-                    Associated Loans (
-                    {
-                      (dialog.data.loans || []).filter(
-                        (loan: ILoanRecord) => loan.type !== "delete",
-                      ).length
-                    }
-                    )
+                    Sponsor <span className={styles.required}>*</span>
                   </label>
+                  <InputText
+                    className={`singlelineText ${styles.sponsorInput}`}
+                    placeholder="Enter sponsor"
+                    value={dialog.data.sponsor}
+                    onChange={(e) =>
+                      onChangeHandler("sponsor", e.target.value)
+                    }
+                  />
+                </div>
 
-                  <div className={styles.loansBox}>
-                    {(dialog.data.loans || []).filter(
-                      (item: ILoanRecord) => item.type !== "delete",
-                    ).length === 0 && (
-                      <div className={styles.loansEmpty}>
-                        No loans linked to this sponsor yet.
-                      </div>
-                    )}
+                <div className={styles.sponsorField}>
+                  <label className={styles.sponsorFieldLabel}>Description</label>
+                  <InputTextarea
+                    className={`singlelineText ${styles.sponsorTextarea}`}
+                    placeholder="Enter description"
+                    value={dialog.data.description}
+                    onChange={(e) =>
+                      onChangeHandler("description", e.target.value)
+                    }
+                  />
+                </div>
 
-                    {(dialog.data.loans || [])
-                      .filter((item: ILoanRecord) => item.type !== "delete")
-                      .map((loan: ILoanRecord) => (
-                        <div key={loan.id} className={styles.loanRow}>
-                          <span className={styles.loanRowBadge}>
-                            {loan.name}
-                          </span>
-                          <span className={styles.loanRowStatus}>
-                            Loan folder linked
-                          </span>
-                          <button
-                            type="button"
-                            className={styles.disassociateBtn}
-                            onClick={() => onDisassociateLoan(loan)}
-                          >
-                            <i className="pi pi-times" /> Disassociate
-                          </button>
-                        </div>
-                      ))}
+                {dialog.type === flags.edit && (
+                  <div className={styles.sponsorField}>
+                    <label className={styles.sponsorFieldLabel}>
+                      Associated Loans (
+                      {
+                        (dialog.data.loans || []).filter(
+                          (loan: ILoanRecord) => loan.type !== "delete",
+                        ).length
+                      }
+                      )
+                    </label>
 
-                    <div className={styles.loanAddRow}>
-                      <MultiSelect
-                        key={`loan-select-${dialog.data.id ?? "new"}`}
-                        value={selectedLoans}
-                        options={updatedLoans.filter(
-                          (loan: ILoanRecord) =>
-                            !loan.sponsor || !loan.sponsor.id,
+                    <div className={styles.loansBox}>
+                      <div className={styles.loansList}>
+                        {(dialog.data.loans || []).filter(
+                          (item: ILoanRecord) => item.type !== "delete",
+                        ).length === 0 && (
+                          <div className={styles.loansEmpty}>
+                            No loans linked to this sponsor yet.
+                          </div>
                         )}
-                        onChange={(e) => setselectedLoans(e.value)}
-                        optionLabel="name"
-                        placeholder="Select loan # e.g. 3000115"
-                        className={styles.sponsorLoanSelect}
-                        filter
-                      />
-                      <Button
-                        label="Add"
-                        icon="pi pi-plus"
-                        className={styles.sponsorLoanAddBtn}
-                        onClick={onAddLoan}
-                        disabled={!selectedLoans?.length}
-                      />
+
+                        {(dialog.data.loans || [])
+                          .filter(
+                            (item: ILoanRecord) => item.type !== "delete",
+                          )
+                          .map((loan: ILoanRecord) => (
+                            <div key={loan.id} className={styles.loanRow}>
+                              <span className={styles.loanRowBadge}>
+                                {loan.name}
+                              </span>
+                              <span className={styles.loanRowStatus}>
+                                Loan folder linked
+                              </span>
+                              <button
+                                type="button"
+                                className={styles.disassociateBtn}
+                                onClick={() => onDisassociateLoan(loan)}
+                              >
+                                <i className="pi pi-times" /> Disassociate
+                              </button>
+                            </div>
+                          ))}
+                      </div>
+
+                      <div className={styles.loanAddRow}>
+                        <MultiSelect
+                          key={`loan-select-${dialog.data.id ?? "new"}`}
+                          value={selectedLoans}
+                          options={availableLoanOptions}
+                          onChange={(e) =>
+                            setselectedLoans(e.value || [])
+                          }
+                          optionLabel="name"
+                          dataKey="id"
+                          placeholder="Select loan # e.g. 3000115"
+                          className={styles.sponsorLoanSelect}
+                          filter
+                          display="chip"
+                          appendTo={
+                            typeof document !== "undefined"
+                              ? document.body
+                              : undefined
+                          }
+                          panelStyle={{ zIndex: 1100000 }}
+                          panelClassName={styles.sponsorLoanSelectPanel}
+                        />
+                        <Button
+                          label="Add"
+                          icon="pi pi-plus"
+                          className={styles.sponsorLoanAddBtn}
+                          onClick={onAddLoan}
+                          disabled={!selectedLoans?.length}
+                        />
+                      </div>
                     </div>
                   </div>
-                </div>
-              )}
-            </div>
-
-            <div className={styles.sponsorDialogFooter}>
-              <Button
-                className="cancelBtn"
-                icon="pi pi-times"
-                label="Cancel"
-                onClick={closeDialog}
-              />
-              <Button
-                label={dialog.type === flags.add ? "Create" : "Update"}
-                icon={dialog.type === flags.add ? "pi pi-plus" : "pi pi-check"}
-                className={styles.sponsorDialogSubmit}
-                onClick={sponsorValidation}
-              />
-            </div>
-          </Dialog>
-
-          {/* ── Delete confirmation dialog ── */}
-          <Dialog
-            visible={dialog.condition && dialog.type === flags.delete}
-            className={styles.deleteDialog}
-            style={{ width: "440px" }}
-            onHide={closeDialog}
-            showCloseIcon={false}
-            showHeader={false}
-            draggable={false}
-            modal
-          >
-            <div className={styles.deleteDialogInner}>
-              <div className={styles.deleteDialogIcon}>
-                <i className="pi pi-trash" />
+                )}
               </div>
 
-              <h3 className={styles.deleteDialogTitle}>Delete Sponsor</h3>
-
-              <p className={styles.deleteDialogMessage}>
-                Are you sure you want to delete this item?
-              </p>
-
-              <div
-                className={styles.deleteDialogFileName}
-                title={dialog.data.sponsor || "this sponsor"}
-              >
-                {dialog.data.sponsor || "this sponsor"}
-              </div>
-
-              <div className={styles.deleteDialogFooter}>
+              <div className={styles.sponsorDialogFooter}>
                 <Button
+                  type="button"
                   className="cancelBtn"
-                  label="Cancel"
                   icon="pi pi-times"
-                  iconPos="left"
+                  label="Cancel"
                   onClick={closeDialog}
                 />
                 <Button
-                  label="Delete"
-                  icon="pi pi-trash"
-                  iconPos="left"
-                  className={styles.deleteDialogConfirm}
+                  type="button"
+                  label={dialog.type === flags.add ? "Create" : "Update"}
+                  icon={
+                    dialog.type === flags.add ? "pi pi-plus" : "pi pi-check"
+                  }
+                  className="submitBtn"
                   onClick={() => {
-                    setLoader(true);
-                    updateSponsor(dialog, true);
+                    void sponsorValidation();
                   }}
                 />
               </div>
             </div>
-          </Dialog>
-        </div>
-      )}
+          </div>
+          </PrimeReactProvider>,
+          document.body,
+        )}
+
+      {dialog.condition &&
+        dialog.type === flags.delete &&
+        typeof document !== "undefined" &&
+        ReactDOM.createPortal(
+          <PrimeReactProvider
+            value={{
+              hideOverlaysOnDocumentScrolling: false,
+              autoZIndex: true,
+              zIndex: {
+                modal: 1100000,
+                overlay: 1100000,
+                menu: 1100000,
+                tooltip: 1100100,
+              },
+            }}
+          >
+          <div
+            className={styles.sponsorOverlay}
+            role="presentation"
+            onMouseDown={(e) => {
+              const target = e.target as Element | null;
+              if (
+                target?.closest?.(
+                  ".p-multiselect-panel, .p-dropdown-panel, .p-connected-overlay",
+                )
+              ) {
+                return;
+              }
+              if (e.target === e.currentTarget) closeDialog();
+            }}
+          >
+            <div
+              className={`${styles.sponsorModal} ${styles.deleteModal}`}
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="sponsor-delete-title"
+              onMouseDown={(e) => e.stopPropagation()}
+            >
+              <div className={styles.deleteDialogInner}>
+                <div className={styles.deleteDialogIcon}>
+                  <i className="pi pi-trash" />
+                </div>
+
+                <h3
+                  id="sponsor-delete-title"
+                  className={styles.deleteDialogTitle}
+                >
+                  Delete Sponsor
+                </h3>
+
+                <p className={styles.deleteDialogMessage}>
+                  Are you sure you want to delete this item?
+                </p>
+
+                <div
+                  className={styles.deleteDialogFileName}
+                  title={dialog.data.sponsor || "this sponsor"}
+                >
+                  {dialog.data.sponsor || "this sponsor"}
+                </div>
+
+                <div className={styles.deleteDialogFooter}>
+                  <Button
+                    type="button"
+                    className="cancelBtn"
+                    label="Cancel"
+                    icon="pi pi-times"
+                    iconPos="left"
+                    onClick={closeDialog}
+                  />
+                  <Button
+                    type="button"
+                    label="Delete"
+                    icon="pi pi-trash"
+                    iconPos="left"
+                    className={styles.deleteDialogConfirm}
+                    onClick={() => {
+                      void confirmDeleteSponsor();
+                    }}
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+          </PrimeReactProvider>,
+          document.body,
+        )}
     </>
   );
 };

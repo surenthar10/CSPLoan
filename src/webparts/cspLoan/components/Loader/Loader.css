@@ -1,9 +1,12 @@
 .loader-container{
     min-height: 80vh;
     max-height: 80vh;
+    width: 100%;
     display: flex;
     justify-content: center;
     align-items: center;
+    background: #edf5f1;
+    box-sizing: border-box;
 }
 /* .loader {
     width: 45px;

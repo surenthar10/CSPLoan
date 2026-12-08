@@ -1,5 +1,4 @@
 // ─── Design Tokens ────────────────────────────────────────────────────────────
-$navy: #1a3a6b;
 $teal: #1a9e98;
 $white: #ffffff;
 $page-bg: #edf5f1;
@@ -12,163 +11,94 @@ $font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
 .headerContainer {
   width: 100%;
   max-width: 100%;
-  padding: 16px 24px 12px;
+  padding: 12px 24px 4px;
   background: $page-bg;
   box-sizing: border-box;
   font-family: $font;
+  flex: 0 0 auto;
 }
 
-// ─── Full-width tab rail ──────────────────────────────────────────────────────
+// ─── Compact tab row ──────────────────────────────────────────────────────────
 .navSection {
-  display: flex;
-  width: 100%;
-  align-items: stretch;
-  gap: 10px;
-  padding: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 4px;
   background: $white;
   border: 1px solid $border;
-  border-radius: 14px;
-  box-shadow:
-    0 1px 2px rgba(15, 23, 42, 0.04),
-    0 8px 24px rgba(15, 23, 42, 0.04);
+  border-radius: 10px;
   box-sizing: border-box;
 }
 
 .tabButton {
-  flex: 1 1 0;
-  min-width: 0;
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 12px;
-  min-height: 56px;
-  padding: 10px 16px;
-  border: 1px solid transparent;
-  border-radius: 10px;
+  gap: 8px;
+  height: 38px;
+  padding: 0 16px;
+  border: none;
+  border-radius: 8px;
   background: transparent;
   cursor: pointer;
-  text-align: left;
   color: $text-body;
-  transition:
-    background 0.2s ease,
-    border-color 0.2s ease,
-    box-shadow 0.2s ease,
-    transform 0.15s ease;
+  white-space: nowrap;
+  transition: background 0.15s ease, color 0.15s ease;
 
   &:hover:not(.active) {
-    background: #f8fafc;
-    border-color: rgba($border, 0.9);
-    transform: translateY(-1px);
+    background: #f1f5f9;
+    color: $text-dark;
   }
 
   &:focus-visible {
     outline: 2px solid rgba($teal, 0.45);
-    outline-offset: 2px;
+    outline-offset: 1px;
   }
-
-  &:active:not(.active) {
-    transform: translateY(0);
-  }
-}
-
-.tabIconWrap {
-  flex: 0 0 38px;
-  width: 38px;
-  height: 38px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: 10px;
-  background: #f1f5f9;
-  color: $text-body;
-  transition:
-    background 0.2s ease,
-    color 0.2s ease,
-    box-shadow 0.2s ease;
 }
 
 .tabIcon {
-  font-size: 16px;
+  font-size: 14px;
   line-height: 1;
-}
-
-.tabCopy {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
 }
 
 .tabLabel {
   font-size: 14px;
-  font-weight: 700;
-  color: $text-dark;
-  line-height: 1.2;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.tabHint {
-  font-size: 11px;
-  font-weight: 500;
-  color: rgba($teal, 0.95);
-  line-height: 1.2;
+  font-weight: 600;
+  line-height: 1;
 }
 
 .active {
-  background: linear-gradient(
-    135deg,
-    rgba($teal, 0.1) 0%,
-    rgba($navy, 0.06) 100%
-  );
-  border-color: rgba($teal, 0.28);
-  box-shadow:
-    inset 0 0 0 1px rgba($white, 0.65),
-    0 4px 14px rgba($teal, 0.12);
-
-  .tabIconWrap {
-    background: linear-gradient(135deg, $teal 0%, darken($teal, 8%) 100%);
-    color: $white;
-    box-shadow: 0 4px 10px rgba($teal, 0.28);
-  }
+  background: rgba($teal, 0.12);
+  color: $teal;
 
   .tabLabel {
-    color: $navy;
+    color: $teal;
   }
 
   &:hover {
-    background: linear-gradient(
-      135deg,
-      rgba($teal, 0.12) 0%,
-      rgba($navy, 0.08) 100%
-    );
+    background: rgba($teal, 0.16);
+    color: $teal;
   }
 }
 
 @media (max-width: 768px) {
   .headerContainer {
-    padding: 12px 16px 8px;
+    padding: 10px 16px 4px;
   }
 
   .navSection {
-    gap: 8px;
-    padding: 6px;
+    display: flex;
+    width: 100%;
   }
 
   .tabButton {
-    flex-direction: column;
-    align-items: center;
+    flex: 1 1 0;
     justify-content: center;
-    gap: 8px;
-    padding: 12px 8px;
-    text-align: center;
+    height: 36px;
+    padding: 0 10px;
   }
 
-  .tabCopy {
-    align-items: center;
-  }
-
-  .tabHint {
-    display: none;
+  .tabLabel {
+    font-size: 13px;
   }
 }

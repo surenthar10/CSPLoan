@@ -11,6 +11,7 @@ import { sp } from "@pnp/sp/presets/all";
 import { useDispatch } from "react-redux";
 import { setIsAdmin } from "../assets/Redux/Features/MainSPContextSlice";
 import Loader from "./Loader/Loader";
+import styles from "./MainComponent.module.scss";
 
 interface IProps {
   context: any;
@@ -56,12 +57,12 @@ const MainComponent = (props: IProps) => {
   }, []);
 
   return (
-    <div>
+    <div className={styles.appShell}>
       {loader ? (
         <Loader />
       ) : (
         <>
-          <div style={{ width: "100%", maxWidth: "100%" }}>
+          <div className={styles.appContent}>
             <TabNavigation activeTab={activeTab} onTabChange={setActiveTab} />
 
             {activeTab === "Loan" && <Loan context={props.context} />}
@@ -71,7 +72,8 @@ const MainComponent = (props: IProps) => {
             {activeTab === "Sponsor" && <Sponsor />}
           </div>
 
-          <Toast ref={toastRefs} />
+          {/* Above portal overlays (1000000) and dropdown panels (1100000). */}
+          <Toast ref={toastRefs} position="top-right" baseZIndex={1200000} />
         </>
       )}
     </div>

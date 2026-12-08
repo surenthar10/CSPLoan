@@ -10,7 +10,7 @@ $text-muted: #64748b;
 $icon-muted: #9ca3af;
 $red: #ef4444;
 $font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-$uniform-btn-height: 40px;
+$uniform-btn-height: 34px;
 
 %button-no-hover-focus {
   outline: none !important;
@@ -32,10 +32,10 @@ $uniform-btn-height: 40px;
   width: auto !important;
   min-width: unset !important;
   max-width: none !important;
-  padding: 0 20px !important;
+  padding: 0 14px !important;
   box-sizing: border-box !important;
-  border-radius: 8px !important;
-  font-size: 14px !important;
+  border-radius: 7px !important;
+  font-size: 12.5px !important;
   display: inline-flex !important;
   align-items: center !important;
   justify-content: center !important;
@@ -49,10 +49,10 @@ $uniform-btn-height: 40px;
 }
 
 .bulkUploadWrapper {
-  padding: 20px 24px 28px;
+  padding: 12px 16px 20px;
   background: $page-bg;
   font-family: $font;
-  height: calc(100vh - 125px);
+  height: calc(100vh - 192px);
   position: relative;
   display: flex;
   flex-direction: column;
@@ -68,7 +68,7 @@ $uniform-btn-height: 40px;
 .stepper {
   display: flex;
   align-items: center;
-  margin-bottom: 24px;
+  margin-bottom: 12px;
   flex: 0 0 auto;
 }
 
@@ -78,8 +78,8 @@ $uniform-btn-height: 40px;
   flex-shrink: 0;
 
   span {
-    margin-left: 8px;
-    font-size: 14px;
+    margin-left: 6px;
+    font-size: 12px;
     font-weight: 500;
     color: $icon-muted;
     white-space: nowrap;
@@ -87,21 +87,21 @@ $uniform-btn-height: 40px;
 }
 
 .circle {
-  width: 28px;
-  height: 28px;
+  width: 24px;
+  height: 24px;
   border-radius: 50%;
   border: 2px solid #d1d5db;
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 13px;
+  font-size: 11px;
   font-weight: 600;
   color: $icon-muted;
   background: $white;
   flex-shrink: 0;
 
   i {
-    font-size: 12px;
+    font-size: 10px;
     font-weight: 700;
   }
 }
@@ -130,8 +130,8 @@ $uniform-btn-height: 40px;
   flex: 1;
   height: 1px;
   background: #d1d5db;
-  margin: 0 12px;
-  min-width: 24px;
+  margin: 0 8px;
+  min-width: 16px;
 }
 
 // ─── Step content ────────────────────────────────────────────────────────────
@@ -140,16 +140,17 @@ $uniform-btn-height: 40px;
   min-height: 0;
   display: flex;
   flex-direction: column;
-  gap: 20px;
+  gap: 10px;
   overflow: hidden;
 }
 
 // ─── Upload drop zone ─────────────────────────────────────────────────────────
 .uploadArea {
   flex: 0 0 auto;
-  min-height: 130px;
-  border: 2px dashed #9fd8cc;
-  border-radius: 10px;
+  min-height: 72px;
+  padding: 10px 14px;
+  border: 1.5px dashed #9fd8cc;
+  border-radius: 8px;
   background: #f7fbf9;
   display: flex;
   flex-direction: column;
@@ -157,6 +158,7 @@ $uniform-btn-height: 40px;
   align-items: center;
   cursor: pointer;
   transition: border-color 0.15s, background 0.15s;
+  box-sizing: border-box;
 
   &:hover,
   &.dragOver {
@@ -166,21 +168,25 @@ $uniform-btn-height: 40px;
 }
 
 .uploadIcon {
-  font-size: 26px;
+  font-size: 18px;
   color: $navy;
-  margin-bottom: 10px;
+  margin-bottom: 4px;
 }
 
 .uploadTitle {
-  font-size: 16px;
+  font-size: 13px;
   font-weight: 500;
   color: $navy;
-  margin-bottom: 5px;
+  margin-bottom: 2px;
 }
 
 .uploadText {
-  font-size: 12px;
+  font-size: 11px;
   color: #94a3b8;
+  text-align: center;
+  max-width: 720px;
+  line-height: 1.35;
+  padding: 0 8px;
 }
 
 .hiddenInput {
@@ -191,13 +197,13 @@ $uniform-btn-height: 40px;
 .fileGridScroll {
   flex: 1 1 auto;
   min-height: 0;
-  max-height: calc(100vh - 360px);
+  max-height: calc(100vh - 300px);
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 2px 6px 8px 2px;
+  padding: 2px 4px 6px 2px;
   margin: 0 -2px;
   border: 1px solid $border;
-  border-radius: 12px;
+  border-radius: 8px;
   background: rgba($white, 0.55);
   scrollbar-width: thin;
   scrollbar-color: #cbd5e1 transparent;
@@ -220,6 +226,172 @@ $uniform-btn-height: 40px;
   }
 }
 
+// ─── Step 2 file mapping table ───────────────────────────────────────────────
+.fileMapTable {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  margin: 6px 8px 8px;
+  background: $white;
+  border: 1px solid $border;
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.fileMapHeader {
+  display: grid;
+  grid-template-columns: minmax(140px, 1.3fr) minmax(160px, 1.5fr) minmax(158px, 180px) 44px;
+  gap: 10px;
+  align-items: center;
+  padding: 6px 12px 6px 10px;
+  background: #f8fafc;
+  border-bottom: 1px solid $border;
+  color: $teal;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  position: sticky;
+  top: 0;
+  z-index: 1;
+
+  @media (max-width: 900px) {
+    display: none;
+  }
+}
+
+.fileMapHeaderPathOnly {
+  grid-template-columns: minmax(140px, 1.3fr) minmax(140px, 1.4fr) minmax(158px, 180px) 44px;
+}
+
+.fileMapRow {
+  display: grid;
+  grid-template-columns: minmax(140px, 1.3fr) minmax(160px, 1.5fr) minmax(158px, 180px) 44px;
+  gap: 10px;
+  align-items: center;
+  min-height: 34px;
+  padding: 4px 10px 4px 8px;
+  border-bottom: 1px solid $border;
+  background: $white;
+  transition: background 0.12s;
+
+  &:last-child {
+    border-bottom: none;
+  }
+
+  &:hover {
+    background: #f8fffe;
+  }
+
+  @media (max-width: 900px) {
+    grid-template-columns: 1fr auto;
+    grid-template-areas:
+      "file remove"
+      "path path"
+      "status status";
+    gap: 4px;
+    min-height: 0;
+    padding: 8px 12px 8px 10px;
+  }
+}
+
+.fileMapRowPathOnly {
+  grid-template-columns: minmax(140px, 1.3fr) minmax(140px, 1.4fr) minmax(158px, 180px) 44px;
+}
+
+.fileMapRowError {
+  background: #fff7f7 !important;
+  box-shadow: inset 3px 0 0 $red;
+
+  &:hover {
+    background: #fff1f2 !important;
+  }
+}
+
+.fileMapFile {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+
+  @media (max-width: 900px) {
+    grid-area: file;
+  }
+}
+
+.fileMapPath {
+  min-width: 0;
+
+  @media (max-width: 900px) {
+    grid-area: path;
+  }
+
+  .pathDropdownTrigger {
+    height: 32px !important;
+    font-size: 12px;
+  }
+}
+
+.fileMapStatus {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 4px;
+  align-items: center;
+  justify-content: flex-start;
+  min-width: 0;
+  overflow: hidden;
+
+  @media (max-width: 900px) {
+    grid-area: status;
+  }
+}
+
+.fileMapActions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  width: 44px;
+  min-width: 44px;
+  flex-shrink: 0;
+
+  @media (max-width: 900px) {
+    grid-area: remove;
+    width: auto;
+    min-width: 32px;
+  }
+}
+
+.fileMapResolvedPath {
+  font-size: 11px;
+  color: $text-body;
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fileMapResolvedPathMuted {
+  color: $text-muted;
+  font-style: italic;
+}
+
+.fileMapHint {
+  display: none; // Banner covers validation; keep rows compact for ~5 visible files
+}
+
+.fileMapOkBadge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba($green, 0.12);
+  border: 1px solid rgba($green, 0.28);
+  color: darken($green, 8%);
+  font-size: 10px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
 .fileGrid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -236,28 +408,44 @@ $uniform-btn-height: 40px;
   min-width: 0;
   background: $white;
   border: 1px solid $border;
-  border-radius: 10px;
-  padding: 16px 18px;
+  border-radius: 8px;
+  padding: 10px 12px;
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.04);
   transition: border-color 0.15s, box-shadow 0.15s, background 0.15s;
 
   .reviewPath {
-    margin-bottom: 12px;
-    font-size: 12px;
-    line-height: 1.4;
+    margin-bottom: 8px;
+    font-size: 11px;
+    line-height: 1.3;
     word-break: break-word;
   }
 
+  .fieldLabel {
+    margin-bottom: 4px;
+    font-size: 11px;
+  }
+
   .tagPills {
-    margin-bottom: 12px;
+    margin-bottom: 8px;
     flex: initial;
+    gap: 6px;
   }
 
   .tagPill {
-    padding: 0 12px !important;
-    min-height: 32px !important;
-    height: 32px !important;
-    font-size: 12px !important;
+    padding: 0 10px !important;
+    min-height: 28px !important;
+    height: 28px !important;
+    font-size: 11px !important;
+  }
+
+  .fileCardHeader {
+    margin-bottom: 4px;
+    padding-right: 0;
+  }
+
+  .taxonomyTagPicker {
+    height: 30px;
+    min-height: 30px;
   }
 }
 
@@ -271,33 +459,36 @@ $uniform-btn-height: 40px;
   display: flex;
   align-items: center;
   gap: 8px;
-  margin: 10px 12px 0;
-  padding: 10px 12px;
+  margin: 8px 8px 0;
+  padding: 7px 10px;
   border: 1px solid rgba($red, 0.28);
   border-radius: 8px;
   background: #fff1f2;
   color: #b91c1c;
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 500;
 
   :global(.pi) {
-    font-size: 14px;
+    font-size: 13px;
     flex-shrink: 0;
   }
 }
 
 .pathErrorBadge {
-  flex-shrink: 0;
-  margin-left: auto;
+  flex-shrink: 1;
+  min-width: 0;
+  max-width: 100%;
   padding: 2px 8px;
   border-radius: 999px;
   background: rgba($red, 0.12);
   border: 1px solid rgba($red, 0.25);
   color: #b91c1c;
-  font-size: 11px;
+  font-size: 10px;
   font-weight: 700;
   letter-spacing: 0.01em;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .pathErrorMessage {
@@ -319,17 +510,16 @@ $uniform-btn-height: 40px;
 }
 
 .removeBtn {
-  position: absolute;
-  top: 10px;
-  right: 10px;
-  width: 24px;
-  height: 24px;
-  border: none;
-  border-radius: 4px;
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  flex-shrink: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
   background: transparent;
   color: $icon-muted;
   cursor: pointer;
-  display: flex;
+  display: inline-flex;
   align-items: center;
   justify-content: center;
   @extend %button-no-hover-focus;
@@ -337,13 +527,14 @@ $uniform-btn-height: 40px;
   &:hover,
   &:focus,
   &:active {
-    color: $icon-muted;
-    background: transparent;
-    border: none;
+    color: $red;
+    background: rgba($red, 0.08);
+    border-color: rgba($red, 0.18);
   }
 
   i {
     font-size: 12px;
+    line-height: 1;
   }
 }
 
@@ -358,8 +549,8 @@ $uniform-btn-height: 40px;
 
 .fileTypeIcon {
   flex-shrink: 0;
-  font-size: 1rem;
-  margin-top: 2px;
+  font-size: 0.85rem;
+  margin-top: 0;
   color: $red;
 
   &:global(.pi-file-word) {
@@ -376,11 +567,19 @@ $uniform-btn-height: 40px;
 }
 
 .fileName {
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 500;
   color: #2563eb;
-  word-break: break-all;
-  line-height: 1.4;
+  line-height: 1.3;
+  word-break: break-word;
+  min-width: 0;
+}
+
+.fileMapFile .fileName {
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .fieldLabel {
@@ -445,6 +644,41 @@ $uniform-btn-height: 40px;
   max-width: 100%;
 }
 
+.pathDropdownTrigger {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  height: 38px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid #d1d5db;
+  background: #fff;
+  font-size: 13px;
+  color: $text-body;
+  cursor: pointer;
+  box-sizing: border-box;
+
+  &:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+  }
+
+  i {
+    color: $text-muted;
+    font-size: 12px;
+    flex-shrink: 0;
+  }
+}
+
+.pathDropdownTriggerOpen {
+  border-color: $teal;
+  box-shadow: 0 0 0 3px rgba($teal, 0.12);
+}
+
 .pathDropdown {
   width: 100% !important;
   max-width: 100%;
@@ -482,6 +716,7 @@ $uniform-btn-height: 40px;
   min-width: 0;
   font-size: 13px;
   line-height: 1.35;
+  text-align: left;
 }
 
 .pathDropdownPlaceholder {
@@ -491,53 +726,87 @@ $uniform-btn-height: 40px;
   white-space: nowrap;
   color: $icon-muted;
   font-size: 13px;
+  text-align: left;
 }
 
 .pathDropdownPanel {
   overflow: hidden;
   box-sizing: border-box;
-  transform: none !important;
-  margin: 0 !important;
-  visibility: hidden;
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 0.12s ease;
+  background: #fff;
+  border: 1px solid $border;
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.12);
+  // Above custom portal overlays / SP chrome.
+  z-index: 1100000;
+}
 
-  :global(.p-dropdown-header) {
-    padding: 8px 10px;
-    border-bottom: 1px solid $border;
-  }
+.pathDropdownSearch {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-bottom: 1px solid $border;
 
-  :global(.p-dropdown-filter) {
-    width: 100%;
+  > .pi-search {
+    color: $text-muted;
     font-size: 13px;
-    padding: 8px 10px;
-  }
-
-  :global(.p-dropdown-items-wrapper) {
-    max-height: 240px;
-  }
-
-  :global(.p-dropdown-item) {
-    overflow: hidden;
-    max-width: 100%;
-    padding: 10px 12px;
-    font-size: 13px;
-  }
-
-  :global(.p-dropdown-item-label) {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    display: block;
-    width: 100%;
   }
 }
 
-.pathDropdownPanelReady {
-  visibility: visible !important;
-  opacity: 1 !important;
-  pointer-events: auto;
+.pathDropdownSearchInput {
+  flex: 1;
+  min-width: 0;
+  border: none !important;
+  box-shadow: none !important;
+  font-size: 13px;
+  padding: 4px 0 !important;
+}
+
+.pathDropdownSearchClear {
+  border: none;
+  background: transparent;
+  color: $text-muted;
+  cursor: pointer;
+  padding: 2px;
+  line-height: 1;
+}
+
+.pathDropdownList {
+  max-height: 240px;
+  overflow: auto;
+  padding: 4px 0;
+}
+
+.pathDropdownOption {
+  width: 100%;
+  display: block;
+  border: none;
+  background: transparent;
+  padding: 10px 12px;
+  cursor: pointer;
+  text-align: left;
+
+  &:hover {
+    background: rgba($teal, 0.08);
+  }
+}
+
+.pathDropdownOptionSelected {
+  background: rgba($teal, 0.12);
+
+  .pathDropdownItem {
+    color: $teal;
+    font-weight: 600;
+  }
+}
+
+.pathDropdownStatus {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px;
+  color: $text-muted;
+  font-size: 13px;
 }
 
 .pathDropdownError {
@@ -584,27 +853,30 @@ $menu-hover: #f1f5f9;
 }
 
 .copyMoveHint {
-  font-size: 13px;
+  font-size: 11.5px;
   color: $text-muted;
-  margin: 0 0 12px;
+  margin: 0 0 6px;
+  line-height: 1.35;
 }
 
 .copyMoveSectionLabel {
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 600;
   color: $teal;
   text-transform: uppercase;
   letter-spacing: 0.03em;
-  margin: 0 0 6px;
+  margin: 0 0 2px;
 }
 
 .copyMoveTreePanel {
   border: 1px solid $border;
   border-radius: 8px;
   background: $white;
-  max-height: 320px;
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
   overflow: auto;
-  padding: 4px 0;
+  padding: 2px 0;
 
   &::-webkit-scrollbar {
     width: 6px;
@@ -640,10 +912,10 @@ $menu-hover: #f1f5f9;
     display: flex !important;
     align-items: center !important;
     gap: 2px;
-    min-height: 36px;
-    border-radius: 6px;
-    padding: 0 10px 0 4px;
-    margin: 1px 6px;
+    min-height: 28px;
+    border-radius: 5px;
+    padding: 0 8px 0 2px;
+    margin: 0 4px;
     cursor: pointer;
     user-select: none;
     transition: background 0.15s ease, color 0.15s ease;
@@ -670,10 +942,10 @@ $menu-hover: #f1f5f9;
   }
 
   :global(.p-tree-toggler) {
-    flex: 0 0 28px;
-    width: 28px !important;
-    height: 28px !important;
-    min-width: 28px;
+    flex: 0 0 22px;
+    width: 22px !important;
+    height: 22px !important;
+    min-width: 22px;
     display: inline-flex !important;
     align-items: center;
     justify-content: center;
@@ -698,7 +970,7 @@ $menu-hover: #f1f5f9;
     }
 
     :global(.p-tree-toggler-icon) {
-      font-size: 12px;
+      font-size: 10px;
       transition: transform 0.15s ease;
     }
   }
@@ -738,16 +1010,16 @@ $menu-hover: #f1f5f9;
 .samePathFolderNode {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   width: 100%;
   min-width: 0;
   pointer-events: none;
 }
 
 .copyMoveTagIcon {
-  flex: 0 0 16px;
-  width: 16px;
-  font-size: 1rem;
+  flex: 0 0 14px;
+  width: 14px;
+  font-size: 0.85rem;
   line-height: 1;
   color: $teal;
   text-align: center;
@@ -756,7 +1028,7 @@ $menu-hover: #f1f5f9;
 .copyMoveNodeLabel {
   flex: 1;
   min-width: 0;
-  font-size: 14px;
+  font-size: 12.5px;
   color: $text-body;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -836,11 +1108,11 @@ $menu-hover: #f1f5f9;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  margin-top: 4px;
+  gap: 8px;
+  margin-top: 2px;
   flex: 0 0 auto;
   flex-wrap: wrap;
-  padding-top: 4px;
+  padding-top: 2px;
 }
 
 .primaryBtn {
@@ -889,13 +1161,31 @@ $menu-hover: #f1f5f9;
 .bulkTagBar {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 8px;
   flex-wrap: wrap;
   flex: 0 0 auto;
   background: $white;
   border: 1px solid $border;
-  border-radius: 10px;
-  padding: 14px 18px;
+  border-radius: 8px;
+  padding: 8px 10px;
+
+  .tagPill {
+    min-height: 32px !important;
+    height: 32px !important;
+    font-size: 12px !important;
+    padding: 0 12px !important;
+  }
+
+  .applyAllBtn {
+    height: 32px !important;
+    min-height: 32px !important;
+    font-size: 12px !important;
+    padding: 0 14px !important;
+  }
+
+  .bulkTagLabel {
+    font-size: 13px;
+  }
 }
 
 .bulkTagPicker {
@@ -905,6 +1195,8 @@ $menu-hover: #f1f5f9;
 }
 
 .taxonomyOverlay {
+  z-index: 1100000 !important;
+
   :global(.p-overlaypanel-content) {
     padding: 0;
   }
@@ -985,19 +1277,26 @@ $menu-hover: #f1f5f9;
 
 .taxonomyTagPicker {
   width: 100%;
-  height: $uniform-btn-height;
-  padding: 0 12px;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 10px;
   border: 1px solid #d1d5db;
-  border-radius: 8px;
+  border-radius: 6px;
   background: $white;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
   cursor: pointer;
   text-align: left;
+  font-size: 12px;
   transition: border-color 0.15s, box-shadow 0.15s, background 0.15s;
   @extend %button-no-hover-focus;
+
+  .pathPlaceholder,
+  .pathPickerIcon {
+    font-size: 12px;
+  }
 
   &:disabled {
     cursor: not-allowed;
@@ -1007,7 +1306,7 @@ $menu-hover: #f1f5f9;
 
   &[data-open="true"] {
     border-color: $teal !important;
-    box-shadow: 0 0 0 3px rgba($teal, 0.12);
+    box-shadow: 0 0 0 2px rgba($teal, 0.12);
   }
 
   &[data-has-selection="true"] {
@@ -1040,7 +1339,7 @@ $menu-hover: #f1f5f9;
 .taxonomyTagValue {
   flex: 1;
   min-width: 0;
-  font-size: 13px;
+  font-size: 12px;
   color: $teal;
   font-weight: 600;
   overflow: hidden;
@@ -1266,13 +1565,14 @@ $menu-hover: #f1f5f9;
 .submitOverlay {
   position: fixed;
   inset: 0;
-  z-index: 1100;
+  z-index: 1000000;
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 24px;
-  background: rgba(17, 24, 39, 0.48);
-  backdrop-filter: blur(2px);
+  box-sizing: border-box;
+  // Match Loan/Sponsor portal dim — never opaque white over SP header/nav.
+  background: rgba(0, 0, 0, 0.4);
 }
 
 .submitProgressCard {
@@ -1405,36 +1705,36 @@ $menu-hover: #f1f5f9;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 28px;
-  padding: 32px 24px 16px;
+  gap: 16px;
+  padding: 12px 12px 8px;
   width: 100%;
-  max-width: 820px;
+  max-width: 760px;
   margin: 0 auto;
 }
 
 .pathModeHeader {
   text-align: center;
-  max-width: 560px;
+  max-width: 520px;
 }
 
 .pathModeTitle {
-  font-size: 22px;
+  font-size: 18px;
   font-weight: 600;
   color: $navy;
-  margin: 0 0 8px;
+  margin: 0 0 4px;
 }
 
 .pathModeHint {
-  font-size: 14px;
+  font-size: 12.5px;
   color: $text-muted;
   margin: 0;
-  line-height: 1.5;
+  line-height: 1.4;
 }
 
 .pathModeOptions {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 16px;
+  gap: 12px;
   width: 100%;
 
   @media (max-width: 720px) {
@@ -1445,11 +1745,11 @@ $menu-hover: #f1f5f9;
 .pathModeOption {
   display: flex;
   align-items: flex-start;
-  gap: 14px;
+  gap: 10px;
   width: 100%;
-  padding: 20px 18px;
-  border: 2px solid $border;
-  border-radius: 12px;
+  padding: 14px 12px;
+  border: 1.5px solid $border;
+  border-radius: 10px;
   background: $white;
   cursor: pointer;
   text-align: left;
@@ -1458,28 +1758,28 @@ $menu-hover: #f1f5f9;
 
   &:hover {
     border-color: rgba($teal, 0.45);
-    box-shadow: 0 4px 14px rgba($navy, 0.06);
+    box-shadow: 0 3px 10px rgba($navy, 0.05);
   }
 
   &:focus,
   &:focus-visible {
     outline: none;
     border-color: $teal;
-    box-shadow: 0 0 0 3px rgba($teal, 0.18);
+    box-shadow: 0 0 0 2px rgba($teal, 0.16);
   }
 }
 
 .pathModeOptionSelected {
   border-color: $teal;
   background: linear-gradient(180deg, #f3fbf9 0%, $white 100%);
-  box-shadow: 0 6px 18px rgba($teal, 0.12);
+  box-shadow: 0 4px 12px rgba($teal, 0.1);
 }
 
 .pathModeOptionIconWrap {
   flex: 0 0 auto;
-  width: 44px;
-  height: 44px;
-  border-radius: 10px;
+  width: 36px;
+  height: 36px;
+  border-radius: 8px;
   background: rgba($teal, 0.1);
   display: flex;
   align-items: center;
@@ -1487,7 +1787,7 @@ $menu-hover: #f1f5f9;
 }
 
 .pathModeOptionIcon {
-  font-size: 20px;
+  font-size: 16px;
   color: $teal;
 }
 
@@ -1496,24 +1796,24 @@ $menu-hover: #f1f5f9;
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
 }
 
 .pathModeOptionTitle {
-  font-size: 16px;
+  font-size: 14px;
   font-weight: 600;
   color: $navy;
-  line-height: 1.3;
+  line-height: 1.25;
 }
 
 .pathModeOptionDesc {
-  font-size: 13px;
+  font-size: 12px;
   color: $text-body;
-  line-height: 1.45;
+  line-height: 1.4;
 }
 
 .pathModeOptionExample {
-  font-size: 12px;
+  font-size: 11px;
   color: $teal;
   font-weight: 500;
   font-family: Consolas, "Courier New", monospace;
@@ -1521,16 +1821,16 @@ $menu-hover: #f1f5f9;
 
 .pathModeOptionCheck {
   flex: 0 0 auto;
-  width: 22px;
-  height: 22px;
+  width: 18px;
+  height: 18px;
   border-radius: 50%;
   border: 2px solid $border;
   display: flex;
   align-items: center;
   justify-content: center;
-  margin-top: 2px;
+  margin-top: 1px;
   color: $white;
-  font-size: 11px;
+  font-size: 10px;
 }
 
 .pathModeOptionCheckSelected {
@@ -1539,12 +1839,12 @@ $menu-hover: #f1f5f9;
 }
 
 // ─── Same path upload ─────────────────────────────────────────────────────────
-.samePathLayout {
+.samePathStep {
   flex: 1 1 auto;
   min-height: 0;
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 20px;
+  grid-template-columns: minmax(280px, 0.9fr) minmax(0, 1.35fr);
+  gap: 12px;
   overflow: hidden;
 
   @media (max-width: 900px) {
@@ -1553,22 +1853,104 @@ $menu-hover: #f1f5f9;
   }
 }
 
+.samePathControlsColumn {
+  order: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+}
+
+.samePathFilesColumn {
+  order: 2;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+
+  .fileGridScroll {
+    flex: 1 1 auto;
+    min-height: 0;
+    max-height: none;
+  }
+}
+
+.samePathFolderPanel {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  overflow: hidden;
+
+  .copyMoveTreePanel {
+    flex: 1 1 auto;
+    min-height: 180px;
+  }
+}
+
+.uploadAreaNarrow {
+  width: 100%;
+  max-width: none;
+  min-height: 56px;
+  margin: 0;
+  padding: 8px 10px;
+  flex: 0 0 auto;
+  flex-direction: row;
+  justify-content: flex-start;
+  align-items: center;
+  gap: 8px;
+  text-align: left;
+
+  .uploadIcon {
+    margin-bottom: 0;
+    font-size: 15px;
+    flex-shrink: 0;
+  }
+
+  .uploadTitle {
+    margin-bottom: 1px;
+    font-size: 12px;
+  }
+
+  .uploadText {
+    max-width: none;
+    padding: 0;
+    text-align: left;
+    font-size: 10.5px;
+    line-height: 1.3;
+  }
+}
+
+.uploadAreaNarrowBody {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.samePathLayout {
+  display: contents;
+}
+
 .samePathPanel {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 4px;
   min-height: 0;
 }
 
 .samePathPreview {
-  font-size: 13px;
+  font-size: 11.5px;
   color: $text-body;
   background: #f8fafc;
   border: 1px solid $border;
-  border-radius: 8px;
-  padding: 10px 14px;
+  border-radius: 6px;
+  padding: 6px 10px;
   word-break: break-all;
-  line-height: 1.6;
+  line-height: 1.4;
 
   strong {
     color: $navy;
@@ -1582,16 +1964,16 @@ $menu-hover: #f1f5f9;
 
 .samePathEmptyFiles {
   flex: 1 1 auto;
-  min-height: 120px;
+  min-height: 0;
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 24px;
+  padding: 14px;
   border: 1px dashed $border;
   border-radius: 8px;
   background: #f8fafc;
   color: $text-muted;
-  font-size: 13px;
+  font-size: 12px;
   text-align: center;
-  line-height: 1.5;
+  line-height: 1.4;
 }

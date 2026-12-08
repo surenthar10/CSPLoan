@@ -8,6 +8,7 @@
 
 import * as React from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal, flushSync } from "react-dom";
 import { sp, SharePointQueryableInstance } from "@pnp/sp/presets/all";
 import { InputText } from "primereact/inputtext";
 import { Button } from "primereact/button";
@@ -15,7 +16,7 @@ import { Dropdown } from "primereact/dropdown";
 import { Menu } from "primereact/menu";
 import { DataTable } from "primereact/datatable";
 import { Column } from "primereact/column";
-import { Dialog } from "primereact/dialog";
+import { PrimeReactProvider } from "primereact/api";
 import Loader from "../Loader/Loader";
 import {
   IAllDropdowns,
@@ -39,14 +40,22 @@ import {
   loanLibraryFields,
   parseLoanSponsorLookup,
   buildSponsorLookupUpdatePayload,
+  tagRequestFields,
+  TAG_REQUEST_TYPE_OPTIONS,
+  TAG_REQUEST_DEFAULT_STATUS,
   toastFunc,
 } from "../../assets/Config/Config";
+import {
+  BLANK_EXCEL_WORKBOOK_BASE64,
+  BLANK_WORD_DOCUMENT_BASE64,
+} from "../../assets/Config/blankOfficeTemplates";
 import styles from "./Loan.module.scss";
 import { useDispatch, useSelector } from "react-redux";
 import { setLoanDetails } from "../../assets/Redux/Features/MainSPContextSlice";
 import { Tree } from "primereact/tree";
 import { TreeNode } from "primereact/treenode";
 import { MultiSelect } from "primereact/multiselect";
+import { OverlayPanel } from "primereact/overlaypanel";
 
 
 // Download a blob as a file in the browser.
@@ -61,8 +70,8 @@ const triggerBlobDownload = (blob: Blob, fileName: string): void => {
   window.setTimeout(() => window.URL.revokeObjectURL(url), 100);
 };
 
-const AVATAR_COLOR = "#4f46e5";
-const LIBRARY_NAME = "testexchange";
+// const LIBRARY_NAME = "testexchange";
+const LIBRARY_NAME = "exchange";
 
 const EMPTY_FILTER: ILoanFilterState = { search: "", sponsor: null };
 
@@ -258,11 +267,39 @@ const escapeODataString = (value: string): string => value.replace(/'/g, "''");
 const getSharePointUrlValue = (value: any): string =>
   String(value?.Url || value?.url || value || "").trim();
 
+// Encode one path segment without double-encoding already-escaped values.
+const encodeSharePointPathSegment = (segment: string): string => {
+  if (!segment) return segment;
+  try {
+    return encodeURIComponent(decodeURIComponent(segment));
+  } catch {
+    return encodeURIComponent(segment);
+  }
+};
+
+// Encode a server-relative or absolute pathname so # % & etc. stay in the path.
+const encodeSharePointPathForUrl = (path: string): string => {
+  if (!path) return "";
+  return path
+    .replace(/\\/g, "/")
+    .split("/")
+    .map((segment) => encodeSharePointPathSegment(segment))
+    .join("/");
+};
+
 // Store and open a stable absolute URL for the original SharePoint file.
 const toAbsoluteSharePointUrl = (value: string): string => {
   if (!value) return "";
   try {
-    return new URL(value, window.location.origin).toString();
+    if (/^https?:\/\//i.test(value)) {
+      const url = new URL(value);
+      // Keep origin/query/hash structure, but encode pathname segments safely.
+      url.pathname = encodeSharePointPathForUrl(url.pathname);
+      return url.toString();
+    }
+
+    const encodedPath = encodeSharePointPathForUrl(value);
+    return new URL(encodedPath, window.location.origin).toString();
   } catch {
     return value;
   }
@@ -283,7 +320,14 @@ const toBrowserPreviewUrl = (absoluteUrl: string, fileName: string): string => {
     "pdf",
   ].includes(extension);
   if (!openInBrowser) return absoluteUrl;
-  return `${absoluteUrl}${absoluteUrl.includes("?") ? "&" : "?"}web=1`;
+
+  try {
+    const url = new URL(absoluteUrl);
+    url.searchParams.set("web", "1");
+    return url.toString();
+  } catch {
+    return `${absoluteUrl}${absoluteUrl.includes("?") ? "&" : "?"}web=1`;
+  }
 };
 
 const getServerRelativePathFromUrl = (value: string): string => {
@@ -366,6 +410,16 @@ const itemMatchesLoanSearch = (item: ILoanRecord, keyword: string): boolean => {
   );
 };
 
+// Escape user text before placing it in a SharePoint Search (KQL) query.
+const escapeKqlValue = (value: string): string =>
+  value
+    .replace(/["*\\()]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+const getLoanSearchCacheKey = (loanRootPath: string, keyword: string): string =>
+  `${normalizeSharePointPath(loanRootPath)}::${keyword.trim().toLowerCase()}`;
+
 const isItemUnderLoanRoot = (
   item: ILoanRecord,
   loanRootPath: string,
@@ -380,6 +434,349 @@ const isItemUnderLoanRoot = (
   }
 
   return isFolderDescendantOrSelf(normalizedRoot, itemPath);
+};
+
+// ─── Local file-upload folder structure helpers ─────────────────────────────
+
+const MAX_LOCAL_UPLOAD_FILES = 5;
+
+interface ILocalUploadFile {
+  id: string;
+  file: File;
+  /** Relative folder under the destination. Empty for standalone files. */
+  relativeFolderPath: string;
+}
+
+const joinUploadRelativePath = (
+  parentPath: string,
+  segment: string,
+): string => {
+  const parent = normalizeFolderPath(parentPath);
+  const name = String(segment || "").trim();
+  if (!parent) return name;
+  if (!name) return parent;
+  return `${parent}/${name}`;
+};
+
+const getLocalUploadDisplayPath = (item: ILocalUploadFile): string =>
+  item.relativeFolderPath
+    ? `${item.relativeFolderPath}/${item.file.name}`
+    : item.file.name;
+
+const expandRelativeFolderPaths = (relativePaths: string[]): string[] => {
+  const expanded = new Set<string>();
+
+  for (const relativePath of relativePaths) {
+    const parts = normalizeFolderPath(relativePath)
+      .split("/")
+      .filter(Boolean);
+    let built = "";
+    for (const part of parts) {
+      built = built ? `${built}/${part}` : part;
+      expanded.add(built);
+    }
+  }
+
+  return Array.from(expanded).sort(
+    (left, right) =>
+      left.split("/").length - right.split("/").length ||
+      left.localeCompare(right),
+  );
+};
+
+const createLocalUploadFileId = (
+  file: File,
+  relativeFolderPath: string,
+): string =>
+  [
+    relativeFolderPath || ".",
+    file.name,
+    file.size,
+    file.lastModified,
+    Math.random().toString(36).slice(2, 8),
+  ].join("::");
+
+const buildLocalUploadFile = (
+  file: File,
+  relativeFolderPath = "",
+): ILocalUploadFile => ({
+  id: createLocalUploadFileId(file, relativeFolderPath),
+  file,
+  relativeFolderPath: normalizeFolderPath(relativeFolderPath),
+});
+
+const getRelativeFolderPathFromFile = (file: File): string => {
+  const relativePath = String((file as File & { webkitRelativePath?: string }).webkitRelativePath || "")
+    .replace(/\\/g, "/")
+    .trim();
+  if (!relativePath || !relativePath.includes("/")) return "";
+  return relativePath.split("/").slice(0, -1).filter(Boolean).join("/");
+};
+
+const readAllDirectoryEntries = (
+  reader: FileSystemDirectoryReader,
+): Promise<FileSystemEntry[]> =>
+  new Promise((resolve, reject) => {
+    const entries: FileSystemEntry[] = [];
+
+    const readBatch = (): void => {
+      reader.readEntries(
+        (batch) => {
+          if (!batch.length) {
+            resolve(entries);
+            return;
+          }
+          entries.push(...batch);
+          readBatch();
+        },
+        (error) => reject(error),
+      );
+    };
+
+    readBatch();
+  });
+
+const readFileFromFileEntry = (entry: FileSystemFileEntry): Promise<File> =>
+  new Promise((resolve, reject) => {
+    entry.file(resolve, reject);
+  });
+
+const traverseFileSystemEntry = async (
+  entry: FileSystemEntry,
+  parentPath = "",
+): Promise<{ files: ILocalUploadFile[]; folders: string[] }> => {
+  if (entry.isFile) {
+    const file = await readFileFromFileEntry(entry as FileSystemFileEntry);
+    return {
+      files: [buildLocalUploadFile(file, parentPath)],
+      folders: parentPath ? [parentPath] : [],
+    };
+  }
+
+  if (!entry.isDirectory) {
+    return { files: [], folders: [] };
+  }
+
+  const folderPath = joinUploadRelativePath(parentPath, entry.name);
+  const reader = (entry as FileSystemDirectoryEntry).createReader();
+  const children = await readAllDirectoryEntries(reader);
+
+  if (!children.length) {
+    return { files: [], folders: [folderPath] };
+  }
+
+  const nested = await Promise.all(
+    children.map((child) => traverseFileSystemEntry(child, folderPath)),
+  );
+
+  return {
+    files: nested.reduce<ILocalUploadFile[]>(
+      (all, result) => all.concat(result.files),
+      [],
+    ),
+    folders: [folderPath].concat(
+      nested.reduce<string[]>(
+        (all, result) => all.concat(result.folders),
+        [],
+      ),
+    ),
+  };
+};
+
+const getEmptyFoldersFromTraversal = (
+  files: ILocalUploadFile[],
+  folders: string[],
+): string[] => {
+  const foldersWithFiles = new Set(
+    expandRelativeFolderPaths(
+      files.map((item) => item.relativeFolderPath).filter(Boolean),
+    ).map((path) => path.toLowerCase()),
+  );
+
+  return Array.from(
+    new Set(
+      folders
+        .map((path) => normalizeFolderPath(path))
+        .filter(Boolean)
+        .filter((path) => !foldersWithFiles.has(path.toLowerCase())),
+    ),
+  );
+};
+
+const collectLocalUploadFilesFromDataTransfer = async (
+  dataTransfer: DataTransfer,
+): Promise<{ files: ILocalUploadFile[]; emptyFolders: string[] }> => {
+  const items = dataTransfer.items;
+  if (items?.length) {
+    const entries: FileSystemEntry[] = [];
+    for (let index = 0; index < items.length; index += 1) {
+      const item = items[index];
+      const entry =
+        typeof item.webkitGetAsEntry === "function"
+          ? item.webkitGetAsEntry()
+          : null;
+      if (entry) entries.push(entry);
+    }
+
+    if (entries.length) {
+      const traversed = await Promise.all(
+        entries.map((entry) => traverseFileSystemEntry(entry)),
+      );
+      const files = traversed.reduce<ILocalUploadFile[]>(
+        (all, result) => all.concat(result.files),
+        [],
+      );
+      const folders = traversed.reduce<string[]>(
+        (all, result) => all.concat(result.folders),
+        [],
+      );
+      return {
+        files,
+        emptyFolders: getEmptyFoldersFromTraversal(files, folders),
+      };
+    }
+  }
+
+  const fallbackFiles = Array.from(dataTransfer.files || []).map((file) =>
+    buildLocalUploadFile(file, getRelativeFolderPathFromFile(file)),
+  );
+  return {
+    files: fallbackFiles,
+    emptyFolders: [],
+  };
+};
+
+const getErrorRawMessage = (error: unknown): string =>
+  [
+    String((error as any)?.message || ""),
+    String((error as any)?.data?.responseBody || ""),
+    String((error as any)?.responseBody || ""),
+    String(error || ""),
+  ].join(" ");
+
+const isSharePointNameConflictError = (error: unknown): boolean =>
+  /already exists|same name|duplicate|1837|0x800700b7|0x80070050|-2130575257/i.test(
+    getErrorRawMessage(error),
+  );
+
+const isSharePointFileLockError = (error: unknown): boolean =>
+  /locked|checked\s*out|check[\s-]?out|must be checked|being used|coauthoring|another user|file is open|currently checked|lock|0x80070021|-2130246326|-2147024864/i.test(
+    getErrorRawMessage(error),
+  );
+
+const isSharePointFileNotFoundError = (error: unknown): boolean =>
+  /not found|does not exist|404|0x80070002|-2147024894|file not found|cannot find/i.test(
+    getErrorRawMessage(error),
+  );
+
+// Limit parallel SharePoint calls (large downloads otherwise throttle / fail).
+const DOWNLOAD_FILE_CONCURRENCY = 4;
+const DOWNLOAD_FOLDER_CONCURRENCY = 2;
+const DOWNLOAD_EMPTY_CHECK_CONCURRENCY = 5;
+const DOWNLOAD_LIST_PAGE_SIZE = 500;
+
+const runTasksWithConcurrency = async <T, R>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> => {
+  if (!items.length) return [];
+
+  const results: R[] = new Array(items.length);
+  let nextIndex = 0;
+
+  const executeWorker = async (): Promise<void> => {
+    while (nextIndex < items.length) {
+      const currentIndex = nextIndex++;
+      results[currentIndex] = await worker(items[currentIndex], currentIndex);
+    }
+  };
+
+  await Promise.all(
+    Array.from(
+      { length: Math.min(Math.max(1, concurrency), items.length) },
+      () => executeWorker(),
+    ),
+  );
+
+  return results;
+};
+
+const isTransientDownloadError = (error: unknown): boolean =>
+  /429|throttl|timeout|timed?\s*out|temporar|network|ECONNRESET|503|502|504|too many requests|conflict|locked/i.test(
+    getErrorRawMessage(error),
+  );
+
+const withDownloadRetry = async <T,>(
+  operation: () => Promise<T>,
+  attempts = 3,
+): Promise<T> => {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      return await operation();
+    } catch (error) {
+      lastError = error;
+      if (attempt >= attempts || !isTransientDownloadError(error)) {
+        throw error;
+      }
+      await new Promise((resolve) =>
+        setTimeout(resolve, 400 * attempt * attempt),
+      );
+    }
+  }
+  throw lastError;
+};
+
+type NewOfficeDocumentKind = "word" | "excel";
+
+const NEW_OFFICE_DOCUMENT_CONFIG: Record<
+  NewOfficeDocumentKind,
+  { label: string; baseName: string; extension: string; base64: string }
+> = {
+  word: {
+    label: "Word document",
+    baseName: "Document",
+    extension: "docx",
+    base64: BLANK_WORD_DOCUMENT_BASE64,
+  },
+  excel: {
+    label: "Excel workbook",
+    baseName: "Book",
+    extension: "xlsx",
+    base64: BLANK_EXCEL_WORKBOOK_BASE64,
+  },
+};
+
+const decodeBase64ToArrayBuffer = (base64: string): ArrayBuffer => {
+  const binary = window.atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) {
+    bytes[index] = binary.charCodeAt(index);
+  }
+  return bytes.buffer;
+};
+
+const buildUniqueOfficeFileName = (
+  baseName: string,
+  extension: string,
+  existingNames: Set<string>,
+): string => {
+  const firstName = `${baseName}.${extension}`;
+  if (!existingNames.has(firstName.toLowerCase())) {
+    return firstName;
+  }
+
+  let counter = 1;
+  while (counter < 1000) {
+    const candidate = `${baseName}${counter}.${extension}`;
+    if (!existingNames.has(candidate.toLowerCase())) {
+      return candidate;
+    }
+    counter += 1;
+  }
+
+  return `${baseName}_${Date.now()}.${extension}`;
 };
 
 const isOtherLoanRootFolder = (
@@ -454,7 +851,7 @@ const filterLoanTreeItems = (
     );
   }
 
-  return result;
+  return sortFoldersBeforeFiles(result);
 };
 
 
@@ -1255,17 +1652,51 @@ const getTaxonomyFromStreamRow = (item: any, fieldName: string): string => {
   return "";
 };
 
+// Normalize SharePoint FSObjType (stream/REST may return "1", 1, or "1;").
+const toFolderType = (value: unknown): number => {
+  const raw = String(value ?? "").trim();
+  const match = raw.match(/\d+/);
+  return Number(match?.[0] || 0) === 1 ? 1 : 0;
+};
+
+const isFolderRecord = (item?: ILoanRecord | null): boolean =>
+  toFolderType(item?.folderType) === 1;
+
+// Keep folders above files in dashboard/folder listings.
+const sortFoldersBeforeFiles = (items: ILoanRecord[]): ILoanRecord[] => {
+  const folders: ILoanRecord[] = [];
+  const files: ILoanRecord[] = [];
+
+  items.forEach((item) => {
+    if (isFolderRecord(item)) {
+      folders.push(item);
+    } else {
+      files.push(item);
+    }
+  });
+
+  const byName = (left: ILoanRecord, right: ILoanRecord): number =>
+    String(left.fileName || left.name || "").localeCompare(
+      String(right.fileName || right.name || ""),
+      undefined,
+      { numeric: true, sensitivity: "base" },
+    );
+
+  return [...folders.sort(byName), ...files.sort(byName)];
+};
+
 // Map a raw renderListDataAsStream row into ILoanRecord.
 const mapRowToLoanRecord = (item: any): ILoanRecord => {
   const sponsorLookup = parseLoanSponsorLookup(item);
 
+  const resolvedId = Number(item.ID ?? item.Id ?? 0);
   return {
-    id: Number(item.ID),
+    id: Number.isFinite(resolvedId) && resolvedId > 0 ? resolvedId : null,
     name: item.FileLeafRef || "",
     fileName: item.FileLeafRef || "",
     fileRef: item.FileRef || "",
     serverRelativeUrl: item.FileRef || "",
-    folderType: Number(item.FSObjType) || 0,
+    folderType: toFolderType(item.FSObjType),
     sponsor: {
       id: sponsorLookup.id || null,
       sponsorTitle: sponsorLookup.sponsorTitle,
@@ -1748,7 +2179,7 @@ const detectTaxonomyCategoryFromPath = (
 
 /* eslint-disable @typescript-eslint/no-floating-promises */
 
-// Multi-select managed metadata tag picker (dropdown + chevron).
+// Multi-select managed metadata tag picker (portaled OverlayPanel — not clipped by modal overflow).
 const TaxonomyTagPicker = ({
   category,
   tree,
@@ -1758,7 +2189,7 @@ const TaxonomyTagPicker = ({
   disabled = false,
   onChange,
 }: ITaxonomyTagPickerProps): React.ReactElement => {
-  const rootRef = useRef<HTMLDivElement>(null);
+  const overlayRef = useRef<OverlayPanel>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const [overlayVisible, setOverlayVisible] = useState(false);
   const [selectedTermIds, setSelectedTermIds] = useState<string[]>(value);
@@ -1798,6 +2229,7 @@ const TaxonomyTagPicker = ({
 
   useEffect(() => {
     if (disabled || !category) {
+      overlayRef.current?.hide();
       setOverlayVisible(false);
     }
   }, [category, disabled]);
@@ -1806,9 +2238,15 @@ const TaxonomyTagPicker = ({
     if (!overlayVisible) return;
     const onDocumentMouseDown = (event: MouseEvent): void => {
       const target = event.target as HTMLElement | null;
-      if (rootRef.current?.contains(target)) {
+      if (!target) return;
+      if (
+        triggerRef.current?.contains(target) ||
+        target.closest?.(".p-overlaypanel") ||
+        target.closest?.(`.${styles.taxonomyOverlay}`)
+      ) {
         return;
       }
+      overlayRef.current?.hide();
       setOverlayVisible(false);
     };
     document.addEventListener("mousedown", onDocumentMouseDown);
@@ -1826,11 +2264,25 @@ const TaxonomyTagPicker = ({
         selectedLabels.join(", ");
   const hasSelection = value.length > 0;
 
+  const openOverlay = (event: React.MouseEvent<HTMLButtonElement>): void => {
+    if (disabled || !category) return;
+    overlayRef.current?.show(event, event.currentTarget);
+    setOverlayVisible(true);
+  };
+
+  const closeOverlay = (): void => {
+    overlayRef.current?.hide();
+    setOverlayVisible(false);
+  };
+
   const toggleOverlay = (event: React.MouseEvent<HTMLButtonElement>): void => {
     event.preventDefault();
     event.stopPropagation();
-    if (disabled || !category) return;
-    setOverlayVisible((prev) => !prev);
+    if (overlayVisible) {
+      closeOverlay();
+      return;
+    }
+    openOverlay(event);
   };
 
   const handleToggle = (termId: string, label: string): void => {
@@ -1892,7 +2344,6 @@ const TaxonomyTagPicker = ({
 
   return (
     <div
-      ref={rootRef}
       className={styles.taxonomyTagPickerRoot}
       data-open={overlayVisible ? "true" : "false"}
     >
@@ -1926,29 +2377,33 @@ const TaxonomyTagPicker = ({
         />
       </button>
 
-      {overlayVisible && (
-        <div className={styles.taxonomyTagDropdown}>
-          <div className={styles.taxonomyOverlayTitle}>
-            <span>{category ? `${category} tags` : "Tags"}</span>
-            <span className={styles.taxonomyOverlayHint}>
-              Click again to remove
-            </span>
-          </div>
-          <div className={styles.taxonomyTreePanel}>
-            {tree.length ? (
-              <Tree
-                className={styles.taxonomyTagTree}
-                value={tree}
-                nodeTemplate={nodeTemplate}
-                propagateSelectionUp={false}
-                propagateSelectionDown={false}
-              />
-            ) : (
-              <div className={styles.copyMoveStatus}>No terms available</div>
-            )}
-          </div>
+      <OverlayPanel
+        ref={overlayRef}
+        className={styles.taxonomyOverlay}
+        dismissable={false}
+        appendTo={typeof document !== "undefined" ? document.body : undefined}
+        onHide={() => setOverlayVisible(false)}
+      >
+        <div className={styles.taxonomyOverlayTitle}>
+          <span>{category ? `${category} tags` : "Tags"}</span>
+          <span className={styles.taxonomyOverlayHint}>
+            Click again to remove
+          </span>
         </div>
-      )}
+        <div className={styles.taxonomyTreePanel}>
+          {tree.length ? (
+            <Tree
+              className={styles.taxonomyTagTree}
+              value={tree}
+              nodeTemplate={nodeTemplate}
+              propagateSelectionUp={false}
+              propagateSelectionDown={false}
+            />
+          ) : (
+            <div className={styles.copyMoveStatus}>No terms available</div>
+          )}
+        </div>
+      </OverlayPanel>
     </div>
   );
 };
@@ -1964,6 +2419,10 @@ const Loan = (props: ILoanProps) => {
 
   // Track current folder path where empty means dashboard root.
   const [currentFolder, setCurrentFolder] = useState("");
+  // Outermost linked-folder path the user opened; New is hidden under this tree.
+  const [linkedFolderAnchor, setLinkedFolderAnchor] = useState<string | null>(
+    null,
+  );
 
   // Keep per-level search and sponsor filter state.
   const [filter, setFilter] = useState<ILoanFilterState>(EMPTY_FILTER);
@@ -1971,13 +2430,22 @@ const Loan = (props: ILoanProps) => {
   // Cache folder content by path to avoid repeated SharePoint fetches.
   // Populated on first visit to each folder. Lets Search/Filter/Reset and
   // breadcrumb back-navigation work instantly without re-hitting SharePoint.
+  // Loan search cache keys are `${loanRoot}::${keyword}` (Search API results).
   const folderCacheRef = useRef<Map<string, ILoanRecord[]>>(new Map());
   const loanTreeCacheRef = useRef<Map<string, ILoanRecord[]>>(new Map());
   const loanTreeLoadPromisesRef = useRef<Map<string, Promise<ILoanRecord[]>>>(
     new Map(),
   );
   const selectedLoanRootRef = useRef("");
+  const currentFolderRef = useRef("");
+  const filterRef = useRef<ILoanFilterState>(EMPTY_FILTER);
+  const officeEditSessionUntilRef = useRef(0);
+  const lastExternalEditRefreshAtRef = useRef(0);
+  const externalEditRefreshPromiseRef = useRef<Promise<void> | null>(null);
   const [loanTreeSearchLoading, setLoanTreeSearchLoading] = useState(false);
+
+  currentFolderRef.current = currentFolder;
+  filterRef.current = filter;
 
   const clearFolderCaches = (): void => {
     folderCacheRef.current.clear();
@@ -2025,6 +2493,8 @@ const Loan = (props: ILoanProps) => {
   const menu = useRef<Menu>(null);
   const menuRef = useRef<Menu>(null);
   const selectedRowRef = useRef<any>(null);
+  const rowActionMenuOpenRef = useRef(false);
+  const suppressRowMenuOutsideCloseRef = useRef(false);
 
   const [rowMenuItems, setRowMenuItems] = useState<any[]>([]);
   const [selectedFolder, setSelectedFolder] = useState<any>(null);
@@ -2048,7 +2518,8 @@ const Loan = (props: ILoanProps) => {
   const isRequestFolderDialogRef = useRef(false);
   const [requestFolderLoading, setRequestFolderLoading] = useState(false);
   const [showFileUpload, setShowFileUpload] = useState(false);
-  const [uploadFiles, setUploadFiles] = useState<File[]>([]);
+  const [uploadFiles, setUploadFiles] = useState<ILocalUploadFile[]>([]);
+  const [uploadEmptyFolders, setUploadEmptyFolders] = useState<string[]>([]);
   const [uploadDragOver, setUploadDragOver] = useState(false);
   const [uploadTagCategory, setUploadTagCategory] =
     useState<TaxonomyCategory | null>(null);
@@ -2075,6 +2546,10 @@ const Loan = (props: ILoanProps) => {
   const [editTagFields, setEditTagFields] = useState<
     Record<TaxonomyCategory, string>
   >({} as Record<TaxonomyCategory, string>);
+  const [showRequestTagDialog, setShowRequestTagDialog] = useState(false);
+  const [requestTagName, setRequestTagName] = useState("");
+  const [requestTagType, setRequestTagType] = useState<string | null>(null);
+  const [requestTagSaving, setRequestTagSaving] = useState(false);
   const [fileUploading, setFileUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState({
     completed: 0,
@@ -2084,11 +2559,15 @@ const Loan = (props: ILoanProps) => {
     failCount: 0,
     phase: "uploading" as "uploading" | "complete",
   });
-  const fileUploadInputRef = useRef<HTMLInputElement>(null);
+  const fileUploadInputRef = useRef<HTMLInputElement | null>(null);
+  const folderUploadInputRef = useRef<HTMLInputElement | null>(null);
   const preserveFileUploadStateOnOpenRef = useRef(false);
   const [showDeleteDialog, setshowDeleteDialog] = useState(false);
-  const [deleteTarget, setDeleteTarget] = useState<ILoanRecord | null>(null);
+  const [deleteTargets, setDeleteTargets] = useState<ILoanRecord[]>([]);
   const [deleteLoading, setDeleteLoading] = useState(false);
+  const [selectedItems, setSelectedItems] = useState<ILoanRecord[]>([]);
+  const [tableFirst, setTableFirst] = useState(0);
+  const [tableRowsPerPage, setTableRowsPerPage] = useState(10);
   const [showShareDialog, setShowShareDialog] = useState(false);
   const [shareDialogUrl, setShareDialogUrl] = useState("");
   const [shareItemName, setShareItemName] = useState("");
@@ -2101,9 +2580,66 @@ const Loan = (props: ILoanProps) => {
   const [copyMoveTreeLoading, setCopyMoveTreeLoading] = useState(false);
   const [showCopyMoveDialog, setShowCopyMoveDialog] = useState(false);
   const [showHyperlinkDialog, setShowHyperlinkDialog] = useState(false);
+
+  // Dropdown/menu panels must sit above loanOverlay (1000000).
+  const loanPrimePortalProps = {
+    hideOverlaysOnDocumentScrolling: false,
+    autoZIndex: true,
+    zIndex: {
+      modal: 1100000,
+      overlay: 1100000,
+      menu: 1100000,
+      tooltip: 1100100,
+    },
+  };
+
+  const isPrimeOverlayTarget = (target: EventTarget | null): boolean => {
+    if (!(target instanceof Element)) return false;
+    return !!target.closest(
+      ".p-multiselect-panel, .p-dropdown-panel, .p-autocomplete-panel, .p-overlaypanel, .p-menu, .p-treeselect-panel, .p-datepicker, .p-connected-overlay",
+    );
+  };
+
+  // Custom portal modal — same pattern as Sponsor (no white SP header/nav sheet).
+  const renderLoanPortalModal = (
+    open: boolean,
+    onClose: () => void,
+    content: React.ReactNode,
+    modalClassName?: string,
+    options?: { allowMaskClose?: boolean },
+  ): React.ReactNode => {
+    if (!open || typeof document === "undefined") return null;
+    const allowMaskClose = options?.allowMaskClose !== false;
+    return createPortal(
+      <PrimeReactProvider value={loanPrimePortalProps}>
+        <div
+          className={styles.loanOverlay}
+          role="presentation"
+          onMouseDown={(e) => {
+            if (!allowMaskClose) return;
+            if (isPrimeOverlayTarget(e.target)) return;
+            if (e.target === e.currentTarget) onClose();
+          }}
+        >
+          <div
+            className={`${styles.loanModal}${
+              modalClassName ? ` ${modalClassName}` : ""
+            }`}
+            role="dialog"
+            aria-modal="true"
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            {content}
+          </div>
+        </div>
+      </PrimeReactProvider>,
+      document.body,
+    );
+  };
   const [hyperlinkTarget, setHyperlinkTarget] = useState<ILoanRecord | null>(
     null,
   );
+  const [hyperlinkTargets, setHyperlinkTargets] = useState<ILoanRecord[]>([]);
   const [hyperlinkSourceLoan, setHyperlinkSourceLoan] =
     useState<ILoanRecord | null>(null);
   const [hyperlinkLoanOptions, setHyperlinkLoanOptions] = useState<ILoanRecord[]>(
@@ -2116,13 +2652,13 @@ const Loan = (props: ILoanProps) => {
   const [copyMoveOperation, setCopyMoveOperation] = useState<"copy" | "move">(
     "copy",
   );
-  const [copyMoveTarget, setCopyMoveTarget] = useState<ILoanRecord | null>(
-    null,
-  );
-  const copyMoveTargetRef = useRef<ILoanRecord | null>(null);
+  const [copyMoveTargets, setCopyMoveTargets] = useState<ILoanRecord[]>([]);
+  const copyMoveTargetsRef = useRef<ILoanRecord[]>([]);
   const shareIframeRef = useRef<HTMLIFrameElement>(null);
   const copyMoveOperationRef = useRef<"copy" | "move">("copy");
   const copyMoveLibraryRootRef = useRef<IFolderDestination | null>(null);
+  const copyMoveLoadedPathsRef = useRef<Set<string>>(new Set());
+  const copyMoveLoadingPathsRef = useRef<Set<string>>(new Set());
   const isAdmin: boolean = useSelector((e: any) => e.MainSPContext.isAdmin);
 
   // Folder depth after the document library root (0 = dashboard).
@@ -2136,17 +2672,294 @@ const Loan = (props: ILoanProps) => {
   };
 
   // User-facing levels: CSP Loan Files = level 1, Loan Number = level 2.
-  // Depth 0/1 → Request button; depth 2+ → existing New menu.
+  // Depth 0/1 → Request button; no multiselect.
+  // Depth 2+ → New menu + multiselect (Download / Move / Copy / Delete).
+  // Inside a linked folder tree → hide New (linked content is read-only for create).
   const currentFolderDepth = getFolderDepth();
-  const canShowNewButton = currentFolderDepth >= 2;
+  const isInsideLinkedFolder =
+    !!linkedFolderAnchor &&
+    !!currentFolder &&
+    isFolderDescendantOrSelf(linkedFolderAnchor, currentFolder);
+  const canShowNewButton = currentFolderDepth >= 2 && !isInsideLinkedFolder;
   const canShowRequestFolder =
     currentFolderDepth === 0 || currentFolderDepth === 1;
+  const canShowMultiSelect = currentFolderDepth >= 2;
+  const canShowItemActions = currentFolderDepth >= 1;
+
+  const getLoanItemSelectionKey = (item: ILoanRecord): string => {
+    if (item.isHyperlink) {
+      return `hl-${item.mappingId || item.id || 0}-${normalizeSharePointPath(
+        item.fileRef || item.serverRelativeUrl || item.fileName || "",
+      )}`.toLowerCase();
+    }
+    return normalizeSharePointPath(
+      item.fileRef || item.serverRelativeUrl || `id-${item.id}-${item.fileName}`,
+    ).toLowerCase();
+  };
+
+  const tableRows = useMemo(
+    () =>
+      displayItems.map((item) => ({
+        ...item,
+        selectionKey: getLoanItemSelectionKey(item),
+      })),
+    [displayItems],
+  );
+
+  const getBulkActionItems = (items: ILoanRecord[] = selectedItems): ILoanRecord[] =>
+    items.filter((item) => !item.isHyperlink && !!String(item.fileRef || "").trim());
+
+  // Hyperlink works for real files and folders (not existing hyperlink rows).
+  const getHyperlinkableItems = (
+    items: ILoanRecord[] = selectedItems,
+  ): ILoanRecord[] =>
+    getBulkActionItems(items)
+      .map((item) =>
+        isFolderRecord(item) ? { ...item, folderType: 1 as const } : item,
+      )
+      .filter((item) => item.id != null && Number(item.id) > 0);
+
+  const clearTableSelection = (): void => {
+    setSelectedItems([]);
+  };
+
+  const getCurrentPageRows = (
+    rows: ILoanRecord[] = tableRows,
+    first = tableFirst,
+    rowsPerPage = tableRowsPerPage,
+  ): ILoanRecord[] => {
+    const start = Math.max(0, first);
+    return rows.slice(start, start + Math.max(1, rowsPerPage));
+  };
+
+  const isRowSelected = (row: ILoanRecord): boolean => {
+    const rowKey = getLoanItemSelectionKey(row);
+    return selectedItems.some(
+      (item) => getLoanItemSelectionKey(item) === rowKey,
+    );
+  };
+
+  // Reset to first page when the folder contents change.
+  useEffect(() => {
+    setTableFirst(0);
+  }, [currentFolder, tableRows.length]);
+
+  // Multiselect only at depth 2+; keep selection on the current page only.
+  useEffect(() => {
+    if (!canShowMultiSelect) {
+      setSelectedItems((previous) => (previous.length ? [] : previous));
+      return;
+    }
+
+    setSelectedItems((previous) => {
+      if (!previous.length) return previous;
+      const pageRowsByKey = new Map(
+        getCurrentPageRows().map((row) => [
+          String((row as any).selectionKey),
+          row,
+        ]),
+      );
+      const next = previous
+        .map((item) => pageRowsByKey.get(getLoanItemSelectionKey(item)))
+        .filter(Boolean) as ILoanRecord[];
+      if (
+        next.length === previous.length &&
+        next.every((item, index) => item === previous[index])
+      ) {
+        return previous;
+      }
+      return next;
+    });
+  }, [tableRows, canShowMultiSelect, tableFirst, tableRowsPerPage]);
+
+  // When any item is checkbox-selected, hide Action column; use bulk bar instead.
+  const hideActionColumn = selectedItems.length > 0;
+
+  const hideRowActionMenu = (): void => {
+    rowActionMenuOpenRef.current = false;
+    menuRef.current?.hide({
+      currentTarget: document.body,
+    } as unknown as React.SyntheticEvent);
+  };
+
+  useEffect(() => {
+    if (hideActionColumn) {
+      hideRowActionMenu();
+    }
+  }, [hideActionColumn]);
+
+  // Close row ⋯ popup on outside click (PrimeReact overlay listener can miss SPFx clicks).
+  useEffect(() => {
+    const handleOutsidePointer = (event: Event): void => {
+      if (!rowActionMenuOpenRef.current || suppressRowMenuOutsideCloseRef.current) {
+        return;
+      }
+
+      const target = event.target as HTMLElement | null;
+      if (!target) return;
+      if (target.closest?.(".p-menu")) return;
+      if (
+        target.closest?.('[data-row-action-trigger="true"]') ||
+        target.closest?.(`.${styles.rowActionBtn}`)
+      ) {
+        return;
+      }
+
+      hideRowActionMenu();
+    };
+
+    document.addEventListener("mousedown", handleOutsidePointer, true);
+    document.addEventListener("touchstart", handleOutsidePointer, true);
+    return () => {
+      document.removeEventListener("mousedown", handleOutsidePointer, true);
+      document.removeEventListener("touchstart", handleOutsidePointer, true);
+    };
+  }, []);
+
+  const tableSelectionProps = canShowMultiSelect
+    ? {
+        selectionMode: "checkbox" as const,
+        selection: selectedItems,
+        // Header checkbox selects only the current page, not all pages.
+        selectionPageOnly: true,
+        metaKeySelection: false,
+        // Keep multi-select checkbox-only so row/action clicks do not toggle selection.
+        onRowClick: (event: { originalEvent: Event }) => {
+          event?.originalEvent?.preventDefault?.();
+        },
+        onSelectionChange: (event: { value: ILoanRecord[] }) => {
+          const nextSelection = Array.isArray(event.value) ? event.value : [];
+          // Extra guard: never keep items from other pages.
+          const pageKeys = new Set(
+            getCurrentPageRows().map((row) => getLoanItemSelectionKey(row)),
+          );
+          const pageOnlySelection = nextSelection.filter((item) =>
+            pageKeys.has(getLoanItemSelectionKey(item)),
+          );
+          if (pageOnlySelection.length > 0) {
+            hideRowActionMenu();
+          }
+          setSelectedItems(pageOnlySelection);
+        },
+        isDataSelectable: (event: { data: ILoanRecord }) =>
+          !event?.data?.isHyperlink,
+      }
+    : {};
 
   const openRequestFolderDialog = (): void => {
     setFolderName("");
     isRequestFolderDialogRef.current = true;
     setIsRequestFolderDialog(true);
     setShowCreateFolder(true);
+  };
+
+  const markFolderRefreshOnReturn = (): void => {
+    // Keep refreshing on tab return for a while so Excel/Word renames show up.
+    officeEditSessionUntilRef.current = Date.now() + 30 * 60 * 1000;
+  };
+
+  const refreshFolderAfterExternalEditRef = useRef<() => Promise<void>>(
+    async () => undefined,
+  );
+
+  // When Excel/Word is renamed in another tab, refresh this folder on return.
+  useEffect(() => {
+    const onVisibilityChange = (): void => {
+      if (document.visibilityState === "visible") {
+        void refreshFolderAfterExternalEditRef.current();
+      }
+    };
+    const onWindowFocus = (): void => {
+      void refreshFolderAfterExternalEditRef.current();
+    };
+
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("focus", onWindowFocus);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("focus", onWindowFocus);
+    };
+  }, []);
+
+  const createNewOfficeDocument = async (
+    kind: NewOfficeDocumentKind,
+  ): Promise<void> => {
+    if (!currentFolder) {
+      toastFunc("error", "Error", "No destination folder selected");
+      return;
+    }
+
+    const config = NEW_OFFICE_DOCUMENT_CONFIG[kind];
+    const folderItems =
+      folderCacheRef.current.get(currentFolder) || displayItems;
+    const existingNames = new Set(
+      folderItems
+        .filter((item) => !!String(item.fileName || "").trim())
+        .map((item) => String(item.fileName).trim().toLowerCase()),
+    );
+    const fileName = buildUniqueOfficeFileName(
+      config.baseName,
+      config.extension,
+      existingNames,
+    );
+
+    try {
+      setLoader(true);
+      const content = decodeBase64ToArrayBuffer(config.base64);
+      const result = await sp.web
+        .getFolderByServerRelativePath(currentFolder)
+        .files.add(fileName, content, false);
+
+      const fileItem: any = await result.file.listItemAllFields();
+      const itemId = Number(fileItem.Id ?? fileItem.ID);
+
+      const rootLoanFolder = mainFolders.find((folder) =>
+        currentFolder.includes(folder.fileRef),
+      );
+      const sponsorId = rootLoanFolder?.sponsor?.id ?? null;
+      if (itemId && sponsorId && sponsorId > 0) {
+        await sp.web.lists
+          .getByTitle(listNames.loan)
+          .items.getById(itemId)
+          .update(buildSponsorLookupUpdatePayload(sponsorId));
+      }
+
+      const updatedItems = await fetchFolderContents(currentFolder);
+      folderCacheRef.current.set(currentFolder, updatedItems);
+      invalidateLoanTreeCacheForPath(currentFolder);
+      await refreshCurrentView();
+
+      const serverRelativeUrl =
+        String(
+          result?.data?.ServerRelativeUrl ||
+            `${normalizeSharePointPath(currentFolder)}/${fileName}`,
+        ).trim();
+      const absoluteUrl = toAbsoluteSharePointUrl(serverRelativeUrl);
+      const browserUrl = toBrowserPreviewUrl(absoluteUrl, fileName);
+      if (browserUrl) {
+        markFolderRefreshOnReturn();
+        window.open(browserUrl, "_blank", "noopener,noreferrer");
+      }
+
+      toastFunc(
+        "success",
+        "Success",
+        `${config.label} "${fileName}" created successfully`,
+      );
+    } catch (error) {
+      console.error(`Create ${config.label} failed:`, error);
+      toastFunc(
+        "error",
+        isSharePointNameConflictError(error)
+          ? "File already exists"
+          : "Unable to create document",
+        isSharePointNameConflictError(error)
+          ? `A file named "${fileName}" already exists in this location.`
+          : `The ${config.label.toLowerCase()} could not be created. Please try again.`,
+      );
+    } finally {
+      setLoader(false);
+    }
   };
 
   const newMenuItems = useMemo(
@@ -2164,11 +2977,21 @@ const Loan = (props: ILoanProps) => {
       },
       {
         label: "File Upload",
-        icon: "pi pi-file",
+        icon: "pi pi-upload",
         command: () => setShowFileUpload(true),
       },
+      {
+        label: "Excel workbook",
+        icon: "pi pi-file-excel",
+        command: () => void createNewOfficeDocument("excel"),
+      },
+      {
+        label: "Word document",
+        icon: "pi pi-file-word",
+        command: () => void createNewOfficeDocument("word"),
+      },
     ],
-    [isAdmin],
+    [isAdmin, currentFolder, displayItems, mainFolders],
   );
 
   // Navigate a hyperlink row to the original source file's parent folder.
@@ -2188,23 +3011,22 @@ const Loan = (props: ILoanProps) => {
     pathsEqual(row.fileRef || row.serverRelativeUrl || "", highlightedOriginalFilePath);
 
   // Build row action menu items for the selected file or folder.
-  const getRowMenuItems = (rowData: any): void => {
+  const buildRowMenuItems = (rowData: any): any[] => {
     if (rowData?.isHyperlink) {
-      setRowMenuItems([
+      return [
         {
           label: "Go to Parent File",
           icon: "pi pi-folder-open",
           command: () => goToParentFile(rowData),
         },
-      ]);
-      return;
+      ];
     }
 
-    setRowMenuItems([
+    return [
       {
         label: "Open in App",
         icon: "pi pi-desktop",
-        visible: selectedRowRef.current?.folderType !== 1,
+        visible: rowData?.folderType !== 1,
         command: () => openFileInDesktopApp(selectedRowRef.current),
       },
       {
@@ -2226,7 +3048,7 @@ const Loan = (props: ILoanProps) => {
       },
       {
         label: "Move To",
-        visible: canShowNewButton,
+        visible: canShowItemActions,
         icon: "pi pi-arrow-right-arrow-left",
         command: () => {
           openCopyMoveDialog(selectedRowRef.current, "move");
@@ -2235,17 +3057,30 @@ const Loan = (props: ILoanProps) => {
       {
         label: "Copy To",
         icon: "pi pi-copy",
-         visible: canShowNewButton,
+        visible: canShowItemActions,
         command: () => {
           openCopyMoveDialog(selectedRowRef.current, "copy");
         },
       },
       {
         label: "Hyperlink",
-        icon: "pi pi-link",
-        visible: selectedRowRef.current?.folderType !== 1,
+        icon: "pi pi-share-alt",
+        // Depth 2+ only (same as multiselect / New menu levels).
+        visible: canShowMultiSelect && !rowData?.isHyperlink,
         command: () => {
-          openHyperlinkDialog(selectedRowRef.current);
+          // Capture row now — menu hide/remount must not lose the folder target.
+          const targetRow = (rowData ||
+            selectedRowRef.current) as ILoanRecord | null;
+          if (!targetRow) return;
+          const normalizedTarget: ILoanRecord = isFolderRecord(targetRow)
+            ? { ...targetRow, folderType: 1 }
+            : { ...targetRow };
+          selectedRowRef.current = normalizedTarget;
+          hideRowActionMenu();
+          // Open after menu overlay closes so the dialog is not blocked.
+          window.setTimeout(() => {
+            void openHyperlinkDialog(normalizedTarget);
+          }, 50);
         },
       },
       {
@@ -2258,8 +3093,8 @@ const Loan = (props: ILoanProps) => {
           setShowRename(true);
           // For files: strip extension so input only shows the base name
           // For folders: use name as-is
-          const name = row.fileName || "";
-          const isFile = row.folderType !== 1;
+          const name = row?.fileName || "";
+          const isFile = row?.folderType !== 1;
           setFolderName(
             isFile ? name.substring(0, name.lastIndexOf(".")) || name : name,
           );
@@ -2269,16 +3104,31 @@ const Loan = (props: ILoanProps) => {
         label: "Edit Tag",
         icon: "pi pi-tags",
         visible:
-          selectedRowRef.current?.folderType !== 1 &&
+          rowData?.folderType !== 1 &&
           !!detectTaxonomyCategoryFromPath(currentFolder),
         command: () => {
           void openEditTagDialog(selectedRowRef.current);
         },
       },
       {
+        label: "Request Tag",
+        icon: "pi pi-plus",
+        visible:
+          rowData?.folderType !== 1 &&
+          !!detectTaxonomyCategoryFromPath(
+            currentFolder ||
+              rowData?.fileRef ||
+              rowData?.serverRelativeUrl ||
+              "",
+          ),
+        command: () => {
+          openRequestTagDialog(selectedRowRef.current);
+        },
+      },
+      {
         label: "Version History",
         icon: "pi pi-history",
-        visible: selectedRowRef.current?.folderType !== 1,
+        visible: rowData?.folderType !== 1,
         command: () => {
           getVersionHistory(selectedRowRef.current);
         },
@@ -2287,13 +3137,70 @@ const Loan = (props: ILoanProps) => {
         label: "Delete",
         icon: "pi pi-trash",
         className: "deleteMenu",
-        visible: canShowNewButton,
+        visible: canShowItemActions,
         command: () => {
-          setDeleteTarget(selectedRowRef.current);
+          if (!selectedRowRef.current) return;
+          setDeleteTargets([selectedRowRef.current]);
           setshowDeleteDialog(true);
         },
       },
-    ]);
+    ];
+  };
+
+  const openRowActionMenu = (
+    event: React.MouseEvent | MouseEvent | any,
+    rowData: ILoanRecord,
+  ): void => {
+    event?.preventDefault?.();
+    event?.stopPropagation?.();
+    if (event?.originalEvent) {
+      event.originalEvent.preventDefault();
+      event.originalEvent.stopPropagation();
+    }
+
+    // Bulk selection owns actions when any item is checked.
+    if (selectedItems.length > 0) {
+      hideRowActionMenu();
+      return;
+    }
+
+    const anchor = event?.currentTarget || event?.target;
+    const clickedSameRow =
+      !!selectedRowRef.current &&
+      getLoanItemSelectionKey(selectedRowRef.current) ===
+        getLoanItemSelectionKey(rowData);
+
+    // Second click on the same row ⋯ toggles the popup closed.
+    if (rowActionMenuOpenRef.current && clickedSameRow) {
+      hideRowActionMenu();
+      return;
+    }
+
+    selectedRowRef.current = rowData;
+    // Commit menu model synchronously so folder ⋯ binds Hyperlink to this row
+    // (async setState can briefly keep the previous file row's commands).
+    flushSync(() => {
+      setRowMenuItems(buildRowMenuItems(rowData));
+    });
+    suppressRowMenuOutsideCloseRef.current = true;
+
+    // Defer show until after model state commits so the popup is not closed by remount.
+    window.setTimeout(() => {
+      if (selectedItems.length > 0) {
+        hideRowActionMenu();
+        suppressRowMenuOutsideCloseRef.current = false;
+        return;
+      }
+      menuRef.current?.show({
+        currentTarget: anchor,
+        target: anchor,
+      } as any);
+      rowActionMenuOpenRef.current = true;
+      // Allow outside-close after the opening click cycle finishes.
+      window.setTimeout(() => {
+        suppressRowMenuOutsideCloseRef.current = false;
+      }, 0);
+    }, 0);
   };
   // Load root-level loan folders and update dashboard state.
   const getLoanData = async (
@@ -2320,7 +3227,7 @@ const Loan = (props: ILoanProps) => {
                 </Eq>
               </Where>
               <OrderBy>
-                <FieldRef Name="ID" Ascending="FALSE" />
+                <FieldRef Name="FileLeafRef" Ascending="TRUE" />
               </OrderBy>
             </Query>
             <ViewFields>${VIEW_FIELDS_XML}</ViewFields>
@@ -2440,7 +3347,16 @@ const Loan = (props: ILoanProps) => {
     );
     const sourceMetadataById = new Map<
       number,
-      Pick<ILoanRecord, "assetmanagement" | "servicing" | "legal" | "fileName">
+      Pick<
+        ILoanRecord,
+        | "assetmanagement"
+        | "servicing"
+        | "legal"
+        | "fileName"
+        | "folderType"
+        | "fileRef"
+        | "serverRelativeUrl"
+      >
     >();
 
     if (sourceIds.length) {
@@ -2479,18 +3395,69 @@ const Loan = (props: ILoanProps) => {
               servicing: source.servicing,
               legal: source.legal,
               fileName: source.fileName,
+              folderType: source.folderType,
+              fileRef: source.fileRef,
+              serverRelativeUrl: source.serverRelativeUrl,
             });
           });
         } catch (error) {
           console.error("Load hyperlink source metadata failed:", error);
         }
       }
+
+      // Stream "In" queries can miss folders or mis-read FSObjType — resolve by item id.
+      const idsNeedingFolderCheck = sourceIds.filter((id) => {
+        const meta = sourceMetadataById.get(id);
+        if (!meta) return true;
+        if (toFolderType(meta.folderType) === 1) return false;
+        // Extension-less names may be folders that streamed as files.
+        return !/\.[^./\\]+$/.test(String(meta.fileName || "").trim());
+      });
+      for (const sourceId of idsNeedingFolderCheck) {
+        try {
+          const item: any = await list.items
+            .getById(sourceId)
+            .select(
+              "Id",
+              "FileLeafRef",
+              "FileRef",
+              "FSObjType",
+              managedMetadataFields.assetManagement,
+              managedMetadataFields.legal,
+              managedMetadataFields.servicing,
+            )();
+          const fileRef = String(item.FileRef || "");
+          const existing = sourceMetadataById.get(sourceId);
+          sourceMetadataById.set(sourceId, {
+            assetmanagement:
+              existing?.assetmanagement ||
+              parseTaxonomyValue(item[managedMetadataFields.assetManagement]),
+            servicing:
+              existing?.servicing ||
+              parseTaxonomyValue(item[managedMetadataFields.servicing]),
+            legal:
+              existing?.legal ||
+              parseTaxonomyValue(item[managedMetadataFields.legal]),
+            fileName: String(item.FileLeafRef || existing?.fileName || ""),
+            folderType: toFolderType(item.FSObjType),
+            fileRef: fileRef || existing?.fileRef || "",
+            serverRelativeUrl: fileRef || existing?.serverRelativeUrl || "",
+          });
+        } catch (error) {
+          console.warn(
+            `Load hyperlink source item ${sourceId} by id failed:`,
+            error,
+          );
+        }
+      }
     }
 
     const seenSources = new Set<string>();
-    return mappings.reduce<ILoanRecord[]>((records, mapping) => {
+    const orphanMappingIds: number[] = [];
+    const linkedRecords = mappings.reduce<ILoanRecord[]>((records, mapping) => {
       const sourceUrl = getSharePointUrlValue(mapping.SourceFileUrl);
       const sourceId = Number(mapping.SourceFileItemId || 0);
+      const mappingId = Number(mapping.Id || 0);
       const sourceKey = `${sourceId}|${sourceUrl.toLowerCase()}`;
 
       if (!sourceUrl || seenSources.has(sourceKey)) {
@@ -2499,18 +3466,32 @@ const Loan = (props: ILoanProps) => {
       seenSources.add(sourceKey);
 
       const sourceMeta = sourceMetadataById.get(sourceId);
+      // Source file/folder was deleted — do not show a stale Linked row.
+      if (sourceId > 0 && !sourceMeta) {
+        if (mappingId > 0) {
+          orphanMappingIds.push(mappingId);
+        }
+        return records;
+      }
+
       const fallbackName = String(
         mapping.Title || sourceUrl.split("/").pop() || "Linked file",
       );
+      const resolvedPath =
+        sourceMeta?.fileRef || getServerRelativePathFromUrl(sourceUrl);
+      const resolvedUrl = sourceMeta?.serverRelativeUrl || sourceUrl;
+      // Prefer source FSObjType so linked folders open in-app (not as files).
+      const resolvedFolderType = toFolderType(sourceMeta?.folderType);
 
       records.push({
         id: sourceId || null,
-        mappingId: Number(mapping.Id || 0) || undefined,
+        mappingId: mappingId || undefined,
         name: sourceMeta?.fileName || fallbackName,
         fileName: sourceMeta?.fileName || fallbackName,
-        fileRef: getServerRelativePathFromUrl(sourceUrl),
-        serverRelativeUrl: sourceUrl,
-        folderType: 0,
+        fileRef: resolvedPath,
+        serverRelativeUrl: resolvedUrl,
+        // Preserve source folder/file type so folder hyperlinks render and open correctly.
+        folderType: resolvedFolderType,
         sponsor: destinationLoan.sponsor,
         createdby: String(mapping.Author?.Title || ""),
         createddate: toSerializableDate(mapping.Created),
@@ -2523,48 +3504,130 @@ const Loan = (props: ILoanProps) => {
       });
       return records;
     }, []);
+
+    // Best-effort cleanup so deleted sources stop reappearing as Linked items.
+    if (orphanMappingIds.length) {
+      void (async () => {
+        const mappingList = sp.web.lists.getByTitle(listNames.loanFileMapping);
+        for (const orphanId of orphanMappingIds) {
+          try {
+            await mappingList.items.getById(orphanId).delete();
+          } catch {
+            try {
+              await mappingList.items.getById(orphanId).update({
+                IsActive: false,
+              });
+            } catch (deactivateError) {
+              console.warn(
+                `Could not clean orphan LoanFileMapping ${orphanId}:`,
+                deactivateError,
+              );
+            }
+          }
+        }
+      })();
+    }
+
+    return linkedRecords;
   };
 
-  // Fetch direct child items for one folder path.
+  // Fetch direct child items for one folder path (paged; avoids threshold on large folders).
+  // If the physical folder is missing (linked-only virtual path), still return mapped items.
   const fetchFolderContents = async (
     folderServerRelativeUrl: string,
   ): Promise<ILoanRecord[]> => {
     const list = sp.web.lists.getByTitle(listNames.loan);
-    const [response, mappedFiles]: [any, ILoanRecord[]] = await Promise.all([
-      list.renderListDataAsStream({
-        ViewXml: `
-          <View Scope="DefaultValue">
-            <Query>
-              <OrderBy>
-                <FieldRef Name="FSObjType" Ascending="FALSE" />
-                <FieldRef Name="FileLeafRef" Ascending="TRUE" />
-              </OrderBy>
-            </Query>
-            <ViewFields>${VIEW_FIELDS_XML}</ViewFields>
-            <RowLimit>2000</RowLimit>
-          </View>
-        `,
-        FolderServerRelativeUrl: folderServerRelativeUrl,
-      }),
-      fetchMappedFiles(folderServerRelativeUrl),
-    ]);
+    const rows: ILoanRecord[] = [];
+    let pagingToken: string | undefined;
 
-    return [
-      ...(response.Row || []).map(mapRowToLoanRecord),
-      ...mappedFiles,
-    ];
+    try {
+      do {
+        const response: any = await list.renderListDataAsStream({
+          ViewXml: `
+            <View Scope="DefaultValue">
+              <Query>
+                <OrderBy>
+                  <FieldRef Name="FSObjType" Ascending="FALSE" />
+                  <FieldRef Name="FileLeafRef" Ascending="TRUE" />
+                </OrderBy>
+              </Query>
+              <ViewFields>${VIEW_FIELDS_XML}</ViewFields>
+              <RowLimit Paged="TRUE">500</RowLimit>
+            </View>
+          `,
+          FolderServerRelativeUrl: folderServerRelativeUrl,
+          Paging: pagingToken,
+        });
+
+        rows.push(...(response.Row || []).map(mapRowToLoanRecord));
+        pagingToken = response.NextHref
+          ? response.NextHref.split("?")[1]
+          : undefined;
+      } while (pagingToken);
+    } catch (error) {
+      // Virtual linked folders may not exist physically on the destination loan.
+      console.warn(
+        `Physical folder unavailable for listing (using linked items): ${folderServerRelativeUrl}`,
+        error,
+      );
+    }
+
+    const mappedFiles = await fetchMappedFiles(folderServerRelativeUrl);
+    // If a physical folder already exists, keep that row and mark it as linked
+    // (still backed by LoanFileMapping). Only add virtual folder rows when missing.
+    const mappedFolderByName = new Map<string, ILoanRecord>();
+    const mappedNonFolders: ILoanRecord[] = [];
+    mappedFiles.forEach((mapped) => {
+      const name = String(mapped.fileName || "").trim().toLowerCase();
+      if (mapped.folderType === 1 && name) {
+        mappedFolderByName.set(name, mapped);
+        return;
+      }
+      mappedNonFolders.push(mapped);
+    });
+
+    const enrichedRows = rows.map((row) => {
+      if (row.folderType !== 1) return row;
+      const name = String(row.fileName || "").trim().toLowerCase();
+      const mappedFolder = name ? mappedFolderByName.get(name) : undefined;
+      if (!mappedFolder) return row;
+      mappedFolderByName.delete(name);
+      return {
+        ...row,
+        mappingId: mappedFolder.mappingId,
+        hasHyperlinkMapping: true,
+      };
+    });
+
+    // Folders first, then files (physical + linked).
+    return sortFoldersBeforeFiles([
+      ...enrichedRows,
+      ...mappedNonFolders,
+      ...Array.from(mappedFolderByName.values()),
+    ]);
   };
   // Get root or folder base list using cache-first behavior.
   const getBaseListForLevel = async (
     folderPath: string,
+    options?: { bypassCache?: boolean },
   ): Promise<ILoanRecord[]> => {
     if (!folderPath) return mainFolders;
 
-    if (folderCacheRef.current.has(folderPath)) {
-      return folderCacheRef.current.get(folderPath)!;
+    const normalizedPath = normalizeSharePointPath(folderPath);
+    if (!options?.bypassCache && folderCacheRef.current.has(normalizedPath)) {
+      return folderCacheRef.current.get(normalizedPath)!;
     }
-    const items = await fetchFolderContents(folderPath);
-    folderCacheRef.current.set(folderPath, items);
+    if (options?.bypassCache) {
+      folderCacheRef.current.delete(normalizedPath);
+      // Also drop any cached key variants for the same path.
+      for (const cachedPath of Array.from(folderCacheRef.current.keys())) {
+        if (pathsEqual(cachedPath, normalizedPath)) {
+          folderCacheRef.current.delete(cachedPath);
+        }
+      }
+    }
+    const items = await fetchFolderContents(normalizedPath);
+    folderCacheRef.current.set(normalizedPath, items);
     return items;
   };
   // Apply search and sponsor filters against a base list.
@@ -2590,7 +3653,7 @@ const Loan = (props: ILoanProps) => {
       );
     }
 
-    return result;
+    return sortFoldersBeforeFiles(result);
   };
 
   const invalidateLoanTreeCacheForPath = (folderPath: string): void => {
@@ -2600,81 +3663,232 @@ const Loan = (props: ILoanProps) => {
     }
 
     const normalizedRoot = normalizeSharePointPath(loanRoot);
-    loanTreeCacheRef.current.delete(normalizedRoot);
-    loanTreeLoadPromisesRef.current.delete(normalizedRoot);
+    const prefix = `${normalizedRoot}::`;
+    Array.from(loanTreeCacheRef.current.keys()).forEach((key) => {
+      if (key === normalizedRoot || key.startsWith(prefix)) {
+        loanTreeCacheRef.current.delete(key);
+      }
+    });
+    Array.from(loanTreeLoadPromisesRef.current.keys()).forEach((key) => {
+      if (key === normalizedRoot || key.startsWith(prefix)) {
+        loanTreeLoadPromisesRef.current.delete(key);
+      }
+    });
   };
 
-  const fetchLoanFolderTreeItems = async (
+  // Hydrate dashboard rows by indexed ID (safe for 21k+ libraries).
+  const fetchLoanRecordsByIds = async (
+    ids: number[],
+  ): Promise<ILoanRecord[]> => {
+    if (!ids.length) {
+      return [];
+    }
+
+    const list = sp.web.lists.getByTitle(listNames.loan);
+    const records: ILoanRecord[] = [];
+    const chunkSize = 30;
+
+    for (let index = 0; index < ids.length; index += chunkSize) {
+      const chunk = ids.slice(index, index + chunkSize);
+      const valuesXml = chunk
+        .map((id) => `<Value Type="Counter">${id}</Value>`)
+        .join("");
+
+      try {
+        const response: any = await list.renderListDataAsStream({
+          ViewXml: `
+            <View Scope="RecursiveAll">
+              <Query>
+                <Where>
+                  <In>
+                    <FieldRef Name="ID" />
+                    <Values>${valuesXml}</Values>
+                  </In>
+                </Where>
+              </Query>
+              <ViewFields>${VIEW_FIELDS_XML}</ViewFields>
+              <RowLimit>${chunk.length}</RowLimit>
+            </View>
+          `,
+        });
+
+        records.push(...(response.Row || []).map(mapRowToLoanRecord));
+      } catch (error) {
+        console.error("Load loan records by ID failed:", error);
+      }
+    }
+
+    return records;
+  };
+
+  // Threshold-safe deep search: SharePoint Search scoped to the loan path,
+  // then hydrate rows by indexed ID. Never loads the whole loan via RecursiveAll.
+  const searchLoanFolderItems = async (
     loanRootPath: string,
+    keyword: string,
   ): Promise<ILoanRecord[]> => {
     const normalizedRoot = normalizeSharePointPath(loanRootPath);
-    const list = sp.web.lists.getByTitle(listNames.loan);
-    const rows: ILoanRecord[] = [];
-    let pagingToken: string | undefined;
+    const safeKeyword = escapeKqlValue(keyword);
+    if (!normalizedRoot || !safeKeyword) {
+      return [];
+    }
 
-    do {
-      const response: any = await list.renderListDataAsStream({
-        ViewXml: `
-          <View Scope="RecursiveAll">
-            <Query>
-              <OrderBy>
-                <FieldRef Name="FSObjType" Ascending="FALSE" />
-                <FieldRef Name="FileLeafRef" Ascending="TRUE" />
-              </OrderBy>
-            </Query>
-            <ViewFields>${VIEW_FIELDS_XML}</ViewFields>
-            <RowLimit Paged="TRUE">2000</RowLimit>
-          </View>
-        `,
-        FolderServerRelativeUrl: normalizedRoot,
-        Paging: pagingToken,
+    const absoluteFolderUrl = toAbsoluteSharePointUrl(normalizedRoot).replace(
+      /\/$/,
+      "",
+    );
+    const tokens = safeKeyword.split(" ").filter(Boolean);
+    const filenameClause = tokens.map((token) => `filename:*${token}*`).join(
+      " AND ",
+    );
+    const queryText =
+      `path:"${absoluteFolderUrl}" (${filenameClause} OR title:*${safeKeyword}*)`;
+
+    let searchHits: Array<{ id: number; path: string; isFolder: boolean }> = [];
+
+    try {
+      let primaryResults: any[] = [];
+
+      if (typeof (sp as any).search === "function") {
+        const searchResponse: any = await (sp as any).search({
+          Querytext: queryText,
+          RowLimit: 300,
+          TrimDuplicates: false,
+          SelectProperties: [
+            "ListItemID",
+            "Path",
+            "OriginalPath",
+            "Filename",
+            "Title",
+            "IsContainer",
+          ],
+        });
+        primaryResults = searchResponse?.PrimarySearchResults || [];
+      } else {
+        const webUrl = props.context.pageContext.web.absoluteUrl;
+        const searchUrl =
+          `${webUrl}/_api/search/query` +
+          `?querytext='${encodeURIComponent(queryText)}'` +
+          "&rowlimit=300&trimduplicates=false" +
+          "&selectproperties='ListItemID,Path,OriginalPath,Filename,Title,IsContainer'";
+        const response = await fetch(searchUrl, {
+          method: "GET",
+          headers: {
+            Accept: "application/json;odata=nometadata",
+          },
+          credentials: "same-origin",
+        });
+        if (!response.ok) {
+          throw new Error(`Search HTTP ${response.status}`);
+        }
+        const payload: any = await response.json();
+        const rows =
+          payload?.PrimaryQueryResult?.RelevantResults?.Table?.Rows || [];
+        primaryResults = rows.map((row: any) => {
+          const cells = row.Cells || [];
+          const getCell = (key: string): string => {
+            const match = cells.find(
+              (cell: any) =>
+                String(cell.Key || "").toLowerCase() === key.toLowerCase(),
+            );
+            return String(match?.Value || "");
+          };
+          return {
+            ListItemID: getCell("ListItemID"),
+            Path: getCell("Path"),
+            OriginalPath: getCell("OriginalPath"),
+            Filename: getCell("Filename"),
+            Title: getCell("Title"),
+            IsContainer: getCell("IsContainer"),
+          };
+        });
+      }
+
+      searchHits = primaryResults
+        .map((row: any) => {
+          const id = Number(row.ListItemID || row.ListItemId || 0);
+          const pathValue = String(row.OriginalPath || row.Path || "").trim();
+          let serverRelative = "";
+          try {
+            serverRelative = pathValue
+              ? normalizeSharePointPath(new URL(pathValue).pathname)
+              : "";
+          } catch {
+            serverRelative = normalizeSharePointPath(pathValue);
+          }
+
+          const isFolder =
+            String(row.IsContainer || "").toLowerCase() === "true" ||
+            String(row.IsContainer || "") === "1";
+
+          return {
+            id,
+            path: serverRelative,
+            isFolder,
+          };
+        })
+        .filter(
+          (hit: { id: number; path: string }) =>
+            hit.id > 0 &&
+            hit.path &&
+            isFolderDescendantOrSelf(normalizedRoot, hit.path),
+        );
+    } catch (error) {
+      console.error("SharePoint Search loan query failed:", error);
+    }
+
+    const hydrated = await fetchLoanRecordsByIds(
+      Array.from(new Set(searchHits.map((hit) => hit.id))),
+    );
+
+    let mappedMatches: ILoanRecord[] = [];
+    try {
+      const mappedFiles = await fetchMappedFiles(normalizedRoot, {
+        allPathsForLoan: true,
       });
-
-      rows.push(...(response.Row || []).map(mapRowToLoanRecord));
-      pagingToken = response.NextHref
-        ? response.NextHref.split("?")[1]
-        : undefined;
-    } while (pagingToken);
-
-    const mappedFiles = await fetchMappedFiles(normalizedRoot, {
-      allPathsForLoan: true,
-    });
+      mappedMatches = mappedFiles.filter((item) =>
+        itemMatchesLoanSearch(item, safeKeyword),
+      );
+    } catch (error) {
+      console.error("Mapped file search failed:", error);
+    }
 
     return dedupeLoanRecords(
       scopeItemsToLoanRoot(
-        [...rows, ...mappedFiles],
+        [...hydrated, ...mappedMatches],
         normalizedRoot,
         mainFolders,
       ),
     );
   };
 
-  const ensureLoanTreeLoaded = async (
+  const ensureLoanSearchLoaded = async (
     loanRootPath: string,
+    keyword: string,
   ): Promise<ILoanRecord[]> => {
-    const normalizedRoot = normalizeSharePointPath(loanRootPath);
-    const cached = loanTreeCacheRef.current.get(normalizedRoot);
+    const cacheKey = getLoanSearchCacheKey(loanRootPath, keyword);
+    const cached = loanTreeCacheRef.current.get(cacheKey);
     if (cached) {
       return cached;
     }
 
-    const inFlight = loanTreeLoadPromisesRef.current.get(normalizedRoot);
+    const inFlight = loanTreeLoadPromisesRef.current.get(cacheKey);
     if (inFlight) {
       return inFlight;
     }
 
-    const promise = fetchLoanFolderTreeItems(normalizedRoot)
+    const promise = searchLoanFolderItems(loanRootPath, keyword)
       .then((items) => {
-        loanTreeCacheRef.current.set(normalizedRoot, items);
-        loanTreeLoadPromisesRef.current.delete(normalizedRoot);
+        loanTreeCacheRef.current.set(cacheKey, items);
+        loanTreeLoadPromisesRef.current.delete(cacheKey);
         return items;
       })
       .catch((error) => {
-        loanTreeLoadPromisesRef.current.delete(normalizedRoot);
+        loanTreeLoadPromisesRef.current.delete(cacheKey);
         throw error;
       });
 
-    loanTreeLoadPromisesRef.current.set(normalizedRoot, promise);
+    loanTreeLoadPromisesRef.current.set(cacheKey, promise);
     return promise;
   };
 
@@ -2687,10 +3901,22 @@ const Loan = (props: ILoanProps) => {
     }
 
     const loanRoot = getActiveLoanRoot(folderPath);
-    if (loanRoot && state.search.trim()) {
-      const cachedTree = loanTreeCacheRef.current.get(loanRoot);
-      const treeItems = cachedTree || (await ensureLoanTreeLoaded(loanRoot));
-      return filterLoanTreeItems(treeItems, state, loanRoot, mainFolders);
+    const trimmedSearch = state.search.trim();
+    if (loanRoot && trimmedSearch) {
+      try {
+        const cachedTree = loanTreeCacheRef.current.get(
+          getLoanSearchCacheKey(loanRoot, trimmedSearch),
+        );
+        const treeItems =
+          cachedTree ||
+          (await ensureLoanSearchLoaded(loanRoot, trimmedSearch));
+        return filterLoanTreeItems(treeItems, state, loanRoot, mainFolders);
+      } catch (error) {
+        console.error("Loan search failed, falling back to folder view:", error);
+        // Threshold-safe fallback: filter the current folder only.
+        const base = await getBaseListForLevel(folderPath);
+        return applyFilter(base, state);
+      }
     }
 
     const base = await getBaseListForLevel(folderPath);
@@ -2700,10 +3926,50 @@ const Loan = (props: ILoanProps) => {
   const refreshCurrentView = async (): Promise<void> => {
     setDisplayItems(await resolveDisplayItems(currentFolder, filter));
   };
+
+  refreshFolderAfterExternalEditRef.current = (): Promise<void> => {
+    const now = Date.now();
+    if (
+      now >= officeEditSessionUntilRef.current ||
+      externalEditRefreshPromiseRef.current ||
+      now - lastExternalEditRefreshAtRef.current < 1500
+    ) {
+      return externalEditRefreshPromiseRef.current || Promise.resolve();
+    }
+
+    const folderPath = currentFolderRef.current;
+    if (!folderPath) {
+      return Promise.resolve();
+    }
+
+    lastExternalEditRefreshAtRef.current = now;
+    const refreshPromise = fetchFolderContents(folderPath)
+      .then(async (items) => {
+        folderCacheRef.current.delete(folderPath);
+        invalidateLoanTreeCacheForPath(folderPath);
+        folderCacheRef.current.set(folderPath, items);
+        setDisplayItems(
+          await resolveDisplayItems(folderPath, filterRef.current),
+        );
+      })
+      .catch((error) => {
+        console.error("Failed to refresh folder after Office edit:", error);
+      })
+      .then(() => {
+        if (externalEditRefreshPromiseRef.current === refreshPromise) {
+          externalEditRefreshPromiseRef.current = null;
+        }
+      });
+
+    externalEditRefreshPromiseRef.current = refreshPromise;
+    return refreshPromise;
+  };
+
   // Navigate to any folder level and refresh visible rows.
   const navigateToFolder = async (
     folderPath: string,
     highlightOriginalPath = "",
+    options?: { enterLinkedFolder?: boolean },
   ): Promise<void> => {
     try {
       setLoader(true);
@@ -2712,26 +3978,73 @@ const Loan = (props: ILoanProps) => {
           ? normalizeSharePointPath(highlightOriginalPath)
           : "",
       );
-      syncSelectedLoanRoot(folderPath);
-      setCurrentFolder(folderPath);
-      setDisplayItems(await resolveDisplayItems(folderPath, filter));
-
-      const loanRoot = getActiveLoanRoot(folderPath);
-      if (loanRoot) {
-        void ensureLoanTreeLoaded(loanRoot).catch((error) => {
-          console.error("Preload loan tree failed:", error);
-        });
+      // Clear search on folder navigation so open never triggers a loan-wide load.
+      const navFilter: ILoanFilterState = { ...filter, search: "" };
+      if (filter.search) {
+        setFilter(navFilter);
+        setLoanTreeSearchLoading(false);
       }
+      const normalizedPath = normalizeSharePointPath(folderPath);
+      setLinkedFolderAnchor((prev) => {
+        if (options?.enterLinkedFolder && normalizedPath) {
+          if (prev && isFolderDescendantOrSelf(prev, normalizedPath)) {
+            return prev;
+          }
+          return normalizedPath;
+        }
+        // Leave linked-folder mode when navigating outside the linked subtree.
+        if (!prev) return null;
+        if (
+          normalizedPath &&
+          isFolderDescendantOrSelf(prev, normalizedPath)
+        ) {
+          return prev;
+        }
+        return null;
+      });
+      syncSelectedLoanRoot(folderPath);
+      setCurrentFolder(normalizedPath || folderPath);
+      clearTableSelection();
+      // Always re-fetch on navigation so deleted linked folders/files are not shown
+      // from a stale cache (especially after parent delete without full page refresh).
+      if (normalizedPath) {
+        await getBaseListForLevel(normalizedPath, { bypassCache: true });
+        invalidateLoanTreeCacheForPath(normalizedPath);
+      }
+      setDisplayItems(await resolveDisplayItems(normalizedPath || folderPath, navFilter));
     } catch (error) {
       console.error("navigateToFolder error:", error);
+      toastFunc(
+        "error",
+        "Error",
+        "Unable to open this folder. Please try again.",
+      );
     } finally {
       setLoader(false);
     }
   };
   // Navigate into folders or open files in a new browser tab (no download).
+  // Linked folders stay in the current (destination) loan path; linked files still open source.
   const handleFolderClick = (row: ILoanRecord): void => {
-    if (row.folderType === 1) {
-      navigateToFolder(row.fileRef);
+    if (isFolderRecord(row)) {
+      if (row.isHyperlink) {
+        const parentPath = normalizeSharePointPath(currentFolder);
+        if (!parentPath || !row.fileName) {
+          toastFunc(
+            "warn",
+            "Warning",
+            "Unable to open this linked folder in the current loan.",
+          );
+          return;
+        }
+        void navigateToFolder(
+          buildDestinationItemPath(parentPath, row.fileName),
+          "",
+          { enterLinkedFolder: true },
+        );
+        return;
+      }
+      void navigateToFolder(row.fileRef);
       return;
     }
 
@@ -2744,6 +4057,16 @@ const Loan = (props: ILoanProps) => {
     }
 
     const browserUrl = toBrowserPreviewUrl(absoluteUrl, row.fileName || "");
+    const extension = String(row.fileName || "")
+      .split(".")
+      .pop()
+      ?.toLowerCase();
+    if (
+      extension &&
+      ["doc", "docx", "xls", "xlsx", "xlsm", "ppt", "pptx"].includes(extension)
+    ) {
+      markFolderRefreshOnReturn();
+    }
     window.open(browserUrl, "_blank", "noopener,noreferrer");
   };
   // Navigate breadcrumb back to dashboard root.
@@ -2754,7 +4077,7 @@ const Loan = (props: ILoanProps) => {
   const goToFolder = (folderPath: string): void => {
     navigateToFolder(folderPath);
   };
-  // Update search filter — instant at root; in-memory tree filter inside a loan.
+  // Update search filter — instant at root; Search API inside a loan (21k-safe).
   const onSearchInputChange = (value: string): void => {
     const newFilter = { ...filter, search: value };
     setFilter(newFilter);
@@ -2768,7 +4091,8 @@ const Loan = (props: ILoanProps) => {
     const trimmedSearch = value.trim();
 
     if (loanRoot && trimmedSearch) {
-      const cachedTree = loanTreeCacheRef.current.get(loanRoot);
+      const cacheKey = getLoanSearchCacheKey(loanRoot, trimmedSearch);
+      const cachedTree = loanTreeCacheRef.current.get(cacheKey);
       if (cachedTree) {
         setDisplayItems(
           filterLoanTreeItems(cachedTree, newFilter, loanRoot, mainFolders),
@@ -2779,12 +4103,26 @@ const Loan = (props: ILoanProps) => {
       void (async () => {
         setLoanTreeSearchLoading(true);
         try {
-          const treeItems = await ensureLoanTreeLoaded(loanRoot);
+          const treeItems = await ensureLoanSearchLoaded(
+            loanRoot,
+            trimmedSearch,
+          );
           setDisplayItems(
             filterLoanTreeItems(treeItems, newFilter, loanRoot, mainFolders),
           );
         } catch (error) {
           console.error("Loan tree search failed:", error);
+          try {
+            const base = await getBaseListForLevel(currentFolder);
+            setDisplayItems(applyFilter(base, newFilter));
+            toastFunc(
+              "warn",
+              "Search limited",
+              "Library is large — showing matches in the current folder only.",
+            );
+          } catch (fallbackError) {
+            console.error("Loan search fallback failed:", fallbackError);
+          }
         } finally {
           setLoanTreeSearchLoading(false);
         }
@@ -2830,36 +4168,76 @@ const Loan = (props: ILoanProps) => {
     }));
   };
 
-  // Build avatar initials from a display name.
-  const getInitials = (name: string): string => {
-    if (!name) return "?";
-    const parts = name.trim().split(" ");
-    return parts.length >= 2
-      ? `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase()
-      : name.slice(0, 2).toUpperCase();
-  };
   // Render Name column with icon and click behavior.
   const nameBodyTemplate = (row: ILoanRecord): React.ReactElement => {
     const isOriginal = isHighlightedOriginalFile(row);
+    const isLinked =
+      !!row.isHyperlink || !!row.hasHyperlinkMapping || Number(row.mappingId) > 0;
+    const isLinkedFolder = isLinked && isFolderRecord(row);
 
     return (
       <span
-        className={`${styles.nameCell} ${
-          isOriginal ? styles.originalFileNameCell : ""
-        }`}
+        className={[
+          styles.nameCell,
+          isOriginal ? styles.originalFileNameCell : "",
+          isLinked ? styles.hyperlinkNameCell : "",
+        ]
+          .filter(Boolean)
+          .join(" ")}
         onClick={() => handleFolderClick(row)}
         title={
-          isOriginal
-            ? `Original file: ${row.fileName}`
-            : row.fileName
+          isLinked
+            ? `Linked ${isLinkedFolder ? "folder" : "file"}: ${row.fileName}`
+            : isOriginal
+              ? `Original file: ${row.fileName}`
+              : row.fileName
         }
       >
-        {row.folderType === 1 ? (
-          <i className={`pi pi-folder ${styles.folderIcon}`} />
-        ) : (
-          <i className={`${getFileIcon(row.fileName)} ${styles.fileIcon}`} />
+        <span
+          className={`${styles.nameIconWrap} ${
+            isLinked ? styles.hyperlinkIconWrap : ""
+          }`}
+        >
+          {isFolderRecord(row) ? (
+            <i
+              className={`pi pi-folder ${styles.folderIcon} ${
+                isLinked ? styles.hyperlinkFolderIcon : ""
+              }`}
+            />
+          ) : (
+            <i
+              className={`${getFileIcon(row.fileName)} ${styles.fileIcon} ${
+                isLinked ? styles.hyperlinkFileIcon : ""
+              }`}
+            />
+          )}
+          {isLinked && (
+            <i
+              className={`pi pi-link ${styles.hyperlinkGlyph}`}
+              aria-hidden="true"
+            />
+          )}
+        </span>
+        <span
+          className={`${styles.truncateCell} ${
+            isLinked ? styles.hyperlinkFileName : ""
+          }`}
+        >
+          {row.fileName}
+        </span>
+        {isLinked && (
+          <span
+            className={styles.hyperlinkBadge}
+            title={
+              isLinkedFolder
+                ? "Linked folder from another loan"
+                : "Linked file from another loan"
+            }
+          >
+            <i className="pi pi-link" />
+            Linked
+          </span>
         )}
-        <span className={styles.truncateCell}>{row.fileName}</span>
         {isOriginal && (
           <span className={styles.originalFileBadge} title="Original source file">
             <i className="pi pi-bookmark-fill" />
@@ -2869,13 +4247,10 @@ const Loan = (props: ILoanProps) => {
       </span>
     );
   };
-  // Render Created By column with avatar initials and name.
+  // Render Created By column with the user display name.
   const createdByBodyTemplate = (rowData: ILoanRecord): React.ReactElement => (
     <div className={styles.createdByCell} title={rowData.createdby || ""}>
-      <span className={styles.avatar} style={{ backgroundColor: AVATAR_COLOR }}>
-        {getInitials(rowData.createdby ?? "")}
-      </span>
-      <span className={styles.createdByName}>{rowData.createdby}</span>
+      <span className={styles.createdByName}>{rowData.createdby || "—"}</span>
     </div>
   );
   // Format date values for table columns.
@@ -2915,65 +4290,317 @@ const Loan = (props: ILoanProps) => {
   const shouldSkipDownloadFolder = (name: string): boolean =>
     name.startsWith("_") || name === "Forms";
 
+  const listFolderFilesForDownload = async (
+    folderPath: string,
+  ): Promise<Array<{ Name: string; ServerRelativeUrl: string }>> => {
+    const path = normalizeSharePointPath(folderPath);
+    // PnP v2 folder files/folders collections do not expose getPaged().
+    const files: any[] = await withDownloadRetry(() =>
+      sp.web
+        .getFolderByServerRelativePath(path)
+        .files.select("Name", "ServerRelativeUrl")
+        .top(DOWNLOAD_LIST_PAGE_SIZE)(),
+    );
+    return (files || []).map((file) => ({
+      Name: String(file?.Name || ""),
+      ServerRelativeUrl: String(file?.ServerRelativeUrl || ""),
+    }));
+  };
+
+  const listFolderSubFoldersForDownload = async (
+    folderPath: string,
+  ): Promise<Array<{ Name: string; ServerRelativeUrl: string }>> => {
+    const path = normalizeSharePointPath(folderPath);
+    const folders: any[] = await withDownloadRetry(() =>
+      sp.web
+        .getFolderByServerRelativePath(path)
+        .folders.select("Name", "ServerRelativeUrl")
+        .top(DOWNLOAD_LIST_PAGE_SIZE)(),
+    );
+    return (folders || [])
+      .map((folder) => ({
+        Name: String(folder?.Name || ""),
+        ServerRelativeUrl: String(folder?.ServerRelativeUrl || ""),
+      }))
+      .filter((folder) => !shouldSkipDownloadFolder(folder.Name));
+  };
+
+  // True when the folder has no downloadable files (including nested).
+  const isFolderEmptyForDownload = async (
+    folderPath: string,
+  ): Promise<boolean> => {
+    const path = normalizeSharePointPath(folderPath);
+    if (!path) return true;
+
+    try {
+      const [files, subFolders] = await Promise.all([
+        listFolderFilesForDownload(path),
+        listFolderSubFoldersForDownload(path),
+      ]);
+
+      if (files.length > 0) {
+        return false;
+      }
+
+      for (const subFolder of subFolders) {
+        const childEmpty = await isFolderEmptyForDownload(
+          subFolder.ServerRelativeUrl,
+        );
+        if (!childEmpty) {
+          return false;
+        }
+      }
+
+      return true;
+    } catch (error) {
+      console.warn(`Could not check if folder is empty: ${path}`, error);
+      // Treat unknown as non-empty so download can still attempt the content.
+      return false;
+    }
+  };
+
+  const downloadFileBuffer = async (
+    serverRelativeUrl: string,
+  ): Promise<ArrayBuffer> =>
+    withDownloadRetry(() =>
+      sp.web
+        .getFileByServerRelativePath(normalizeSharePointPath(serverRelativeUrl))
+        .getBuffer(),
+    );
+
   // Download a file directly or a folder as recursive zip.
   const downloadFile = async (rowData: any): Promise<void> => {
-    if (!rowData?.fileRef) {
+    await downloadItems([rowData]);
+  };
+
+  const downloadItems = async (items: ILoanRecord[]): Promise<void> => {
+    const targets = getBulkActionItems(items);
+    if (!targets.length) {
       toastFunc("error", "Error", "Invalid item selected");
       return;
     }
 
     try {
       setLoader(true);
-      const isFile = rowData.folderType !== 1;
 
-      if (isFile) {
-        const buffer = await sp.web
-          .getFileByServerRelativePath(rowData.fileRef)
-          .getBuffer();
-        triggerBlobDownload(new Blob([buffer]), rowData.fileName);
+      // Block empty folders (single or multiple) with an error alert.
+      const emptyFolders: string[] = [];
+      const downloadableTargets: ILoanRecord[] = [];
+      const folderTargets = targets.filter((item) => item.folderType === 1);
+      const fileTargets = targets.filter((item) => item.folderType !== 1);
+
+      const emptyFlags = await runTasksWithConcurrency(
+        folderTargets,
+        DOWNLOAD_EMPTY_CHECK_CONCURRENCY,
+        async (item) => {
+          const isEmpty = await isFolderEmptyForDownload(item.fileRef);
+          return { item, isEmpty };
+        },
+      );
+
+      emptyFlags.forEach(({ item, isEmpty }) => {
+        if (isEmpty) {
+          emptyFolders.push(
+            String(item.fileName || "Folder").trim() || "Folder",
+          );
+          return;
+        }
+        downloadableTargets.push(item);
+      });
+      downloadableTargets.push(...fileTargets);
+
+      if (emptyFolders.length) {
+        toastFunc(
+          "error",
+          emptyFolders.length === 1 ? "Empty folder" : "Empty folders",
+          emptyFolders.length === 1
+            ? `"${emptyFolders[0]}" is empty and cannot be downloaded.`
+            : `These folders are empty and cannot be downloaded: ${emptyFolders
+                .map((name) => `"${name}"`)
+                .join(", ")}.`,
+        );
+      }
+
+      if (!downloadableTargets.length) {
+        return;
+      }
+
+      // Single file downloads directly; everything else becomes one zip.
+      if (
+        downloadableTargets.length === 1 &&
+        downloadableTargets[0].folderType !== 1
+      ) {
+        const file = downloadableTargets[0];
+        const buffer = await downloadFileBuffer(file.fileRef);
+        triggerBlobDownload(new Blob([buffer]), file.fileName);
+        if (!emptyFolders.length) {
+          toastFunc("success", "Success", "Download started");
+        }
         return;
       }
 
       // eslint-disable-next-line @typescript-eslint/no-var-requires
       const JSZipModule = require("jszip");
       const zip = new JSZipModule();
+      const failedPaths: string[] = [];
+      let addedFileCount = 0;
 
       const addFolderToZip = async (
         folderPath: string,
-        zipFolder: typeof zip,
+        zipFolder: any,
       ): Promise<void> => {
         const [files, subFolders] = await Promise.all([
-          sp.web.getFolderByServerRelativePath(folderPath).files(),
-          sp.web.getFolderByServerRelativePath(folderPath).folders(),
+          listFolderFilesForDownload(folderPath),
+          listFolderSubFoldersForDownload(folderPath),
         ]);
 
-        await Promise.all(
-          files.map(async (file) => {
-            const buffer = await sp.web
-              .getFileByServerRelativePath(file.ServerRelativeUrl)
-              .getBuffer();
-            zipFolder.file(file.Name, buffer);
-          }),
+        // Bounded concurrency avoids SharePoint throttling on large folders.
+        await runTasksWithConcurrency(
+          files,
+          DOWNLOAD_FILE_CONCURRENCY,
+          async (file) => {
+            try {
+              const buffer = await downloadFileBuffer(file.ServerRelativeUrl);
+              zipFolder.file(file.Name, buffer);
+              addedFileCount += 1;
+            } catch (error) {
+              console.error(
+                `Download failed for file ${file.ServerRelativeUrl}:`,
+                error,
+              );
+              failedPaths.push(file.Name || file.ServerRelativeUrl);
+            }
+          },
         );
 
-        await Promise.all(
-          subFolders
-            .filter((subFolder) => !shouldSkipDownloadFolder(subFolder.Name))
-            .map(async (subFolder) => {
+        await runTasksWithConcurrency(
+          subFolders,
+          DOWNLOAD_FOLDER_CONCURRENCY,
+          async (subFolder) => {
+            try {
               const childZipFolder = zipFolder.folder(subFolder.Name);
               if (childZipFolder) {
-                await addFolderToZip(subFolder.ServerRelativeUrl, childZipFolder);
+                await addFolderToZip(
+                  subFolder.ServerRelativeUrl,
+                  childZipFolder,
+                );
               }
-            }),
+            } catch (error) {
+              console.error(
+                `Download failed for folder ${subFolder.ServerRelativeUrl}:`,
+                error,
+              );
+              failedPaths.push(subFolder.Name || subFolder.ServerRelativeUrl);
+            }
+          },
         );
       };
 
-      await addFolderToZip(rowData.fileRef, zip);
-      const zipBlob: Blob = await zip.generateAsync({ type: "blob" });
-      triggerBlobDownload(zipBlob, `${rowData.fileName}.zip`);
+      const usedZipNames = new Set<string>();
+      const uniqueZipName = (name: string): string => {
+        const trimmed = String(name || "item").trim() || "item";
+        if (!usedZipNames.has(trimmed.toLowerCase())) {
+          usedZipNames.add(trimmed.toLowerCase());
+          return trimmed;
+        }
+        let index = 1;
+        while (usedZipNames.has(`${trimmed} (${index})`.toLowerCase())) {
+          index += 1;
+        }
+        const next = `${trimmed} (${index})`;
+        usedZipNames.add(next.toLowerCase());
+        return next;
+      };
+
+      // Folders first (sequential), then root files with limited concurrency.
+      const rootFolders = downloadableTargets.filter(
+        (item) => item.folderType === 1,
+      );
+      const rootFiles = downloadableTargets.filter(
+        (item) => item.folderType !== 1,
+      );
+
+      for (const item of rootFolders) {
+        const folderName = uniqueZipName(item.fileName || "Folder");
+        const folderZip = zip.folder(folderName);
+        if (folderZip) {
+          try {
+            await addFolderToZip(item.fileRef, folderZip);
+          } catch (error) {
+            console.error(`Download failed for folder ${item.fileRef}:`, error);
+            failedPaths.push(item.fileName || item.fileRef);
+          }
+        }
+      }
+
+      await runTasksWithConcurrency(
+        rootFiles,
+        DOWNLOAD_FILE_CONCURRENCY,
+        async (item) => {
+          try {
+            const buffer = await downloadFileBuffer(item.fileRef);
+            zip.file(uniqueZipName(item.fileName || "File"), buffer);
+            addedFileCount += 1;
+          } catch (error) {
+            console.error(`Download failed for file ${item.fileRef}:`, error);
+            failedPaths.push(item.fileName || item.fileRef);
+          }
+        },
+      );
+
+      if (!addedFileCount) {
+        toastFunc(
+          "error",
+          "Download failed",
+          failedPaths.length
+            ? `Could not download any files. Failed: ${failedPaths
+                .slice(0, 5)
+                .map((name) => `"${name}"`)
+                .join(", ")}${failedPaths.length > 5 ? "…" : ""}.`
+            : "No downloadable files were found.",
+        );
+        return;
+      }
+
+      const zipBlob: Blob = await zip.generateAsync({
+        type: "blob",
+        compression: "DEFLATE",
+        compressionOptions: { level: 1 },
+      });
+      const zipName =
+        downloadableTargets.length === 1
+          ? `${downloadableTargets[0].fileName || "download"}.zip`
+          : `CSPLoan_Download_${downloadableTargets.length}_items.zip`;
+      triggerBlobDownload(zipBlob, zipName);
+
+      if (failedPaths.length) {
+        toastFunc(
+          "warn",
+          "Download partially completed",
+          `${addedFileCount} ${
+            addedFileCount === 1 ? "file was" : "files were"
+          } downloaded. ${failedPaths.length} failed: ${failedPaths
+            .slice(0, 5)
+            .map((name) => `"${name}"`)
+            .join(", ")}${failedPaths.length > 5 ? "…" : ""}.`,
+        );
+      } else {
+        toastFunc(
+          "success",
+          "Success",
+          downloadableTargets.length === 1
+            ? "Download started"
+            : `${downloadableTargets.length} items downloaded`,
+        );
+      }
     } catch (err) {
-      console.error("downloadFile error:", err);
-      toastFunc("error", "Error", "Failed to download");
+      console.error("downloadItems error:", err);
+      toastFunc(
+        "error",
+        "Error",
+        getSharePointErrorMessage(err) ||
+          "Failed to download. Try fewer items or try again.",
+      );
     } finally {
       setLoader(false);
     }
@@ -3122,20 +4749,27 @@ const Loan = (props: ILoanProps) => {
     }
 
     try {
+      // Close popup first so it never sits over the page loader.
+      setShowRename(false);
       setLoader(true);
-      const parentPath = folderPath.substring(0, folderPath.lastIndexOf("/"));
+      const sourcePath = normalizeSharePointPath(folderPath);
+      const parentPath = sourcePath.substring(0, sourcePath.lastIndexOf("/"));
       const newFolderPath = `${parentPath}/${fullNewName}`;
 
       if (isFile) {
         // Resolve list item ID before updating file name.
         const fileItem: any = await sp.web
-          .getFileByServerRelativePath(folderPath)
+          .getFileByServerRelativePath(sourcePath)
           .listItemAllFields();
+        const fileItemId = Number(fileItem?.Id ?? fileItem?.ID ?? 0);
+
+        // Clear Excel/Word checkout so rename is not blocked.
+        await ensureOfficeFileUnlocked(fileItemId, sourcePath);
 
         // Rename file using validateUpdateListItem for version-safe update.
         await sp.web.lists
           .getByTitle(listNames.loan)
-          .items.getById(fileItem.Id)
+          .items.getById(fileItemId || fileItem.Id)
           .validateUpdateListItem(
             [{ FieldName: "FileLeafRef", FieldValue: fullNewName }],
             false,
@@ -3143,7 +4777,7 @@ const Loan = (props: ILoanProps) => {
       } else {
         // Rename folder by moveByPath and then update folder title.
         await sp.web
-          .getFolderByServerRelativePath(folderPath)
+          .getFolderByServerRelativePath(sourcePath)
           .moveByPath(newFolderPath, true);
 
         const folderItem: any = await sp.web
@@ -3161,7 +4795,7 @@ const Loan = (props: ILoanProps) => {
       const cachedItems = folderCacheRef.current.get(levelPath) ?? mainFolders;
 
       const updatedItems = cachedItems.map((item) =>
-        item.fileRef === folderPath
+        pathsEqual(item.fileRef, sourcePath)
           ? {
               ...item,
               fileName: fullNewName,
@@ -3172,9 +4806,9 @@ const Loan = (props: ILoanProps) => {
           : item,
       );
 
-      folderCacheRef.current.delete(folderPath);
+      folderCacheRef.current.delete(sourcePath);
       folderCacheRef.current.set(levelPath, updatedItems);
-      invalidateLoanTreeCacheForPath(folderPath);
+      invalidateLoanTreeCacheForPath(sourcePath);
 
       if (filter.search.trim() && getActiveLoanRoot(currentFolder)) {
         void refreshCurrentView();
@@ -3200,7 +4834,6 @@ const Loan = (props: ILoanProps) => {
         "Success",
         `Renamed to "${fullNewName}" successfully`,
       );
-      setShowRename(false);
       setSelectedFolder(null);
       setFolderName("");
     } catch (error) {
@@ -3212,7 +4845,13 @@ const Loan = (props: ILoanProps) => {
         toPath: "",
         result: "Failed",
       });
-      toastFunc("error", "Error", "Failed to rename");
+      toastFunc(
+        "error",
+        isSharePointFileLockError(error) ? "File is still open" : "Error",
+        isSharePointFileLockError(error)
+          ? `"${oldName}" is still open in Excel/Word. Close that tab or app, then rename again.`
+          : getSharePointErrorMessage(error) || "Failed to rename",
+      );
     } finally {
       setLoader(false);
     }
@@ -3221,6 +4860,12 @@ const Loan = (props: ILoanProps) => {
   const openFileInDesktopApp = (row: any) => {
     const fileUrl = toAbsoluteSharePointUrl(row.serverRelativeUrl);
     const extension = row.fileName.split(".").pop()?.toLowerCase();
+    if (
+      extension &&
+      ["doc", "docx", "xls", "xlsx", "xlsm", "ppt", "pptx"].includes(extension)
+    ) {
+      markFolderRefreshOnReturn();
+    }
     switch (extension) {
       case "doc":
       case "docx":
@@ -3713,12 +5358,17 @@ const Loan = (props: ILoanProps) => {
   const confirmVersionAction = async (): Promise<void> => {
     if (!versionActionDialog.version || !versionActionDialog.action) return;
 
-    if (versionActionDialog.action === "restore") {
-      await restoreFileVersion(versionActionDialog.version);
+    const action = versionActionDialog.action;
+    const version = versionActionDialog.version;
+    // Close confirm popup immediately; keep version history list open.
+    setVersionActionDialog(EMPTY_VERSION_ACTION);
+
+    if (action === "restore") {
+      await restoreFileVersion(version);
       return;
     }
 
-    await deleteFileVersion(versionActionDialog.version);
+    await deleteFileVersion(version);
   };
 
   const closeVersionHistoryDialog = (): void => {
@@ -3749,9 +5399,7 @@ const Loan = (props: ILoanProps) => {
       return;
     }
 
-    const absoluteUrl = /^https?:\/\//i.test(versionUrl)
-      ? versionUrl
-      : new URL(versionUrl, window.location.origin).href;
+    const absoluteUrl = toAbsoluteSharePointUrl(versionUrl);
     const fileName =
       version.name || versionHistoryTarget?.fileName || "";
     const isOfficeDocument = isOfficeDocumentName(fileName);
@@ -3764,7 +5412,7 @@ const Loan = (props: ILoanProps) => {
 
     const browserUrl =
       isOfficeDocument && version.isCurrent
-        ? `${absoluteUrl}${absoluteUrl.includes("?") ? "&" : "?"}web=1`
+        ? toBrowserPreviewUrl(absoluteUrl, fileName)
         : absoluteUrl;
     window.open(browserUrl, "_blank", "noopener,noreferrer");
   };
@@ -3929,16 +5577,18 @@ const Loan = (props: ILoanProps) => {
   // Render action menu trigger button for each table row.
   const actionTemplate = (rowData: any): React.ReactElement => (
     <Button
+      type="button"
       icon="pi pi-ellipsis-h"
       text
       rounded
       className={styles.rowActionBtn}
-      onClick={(e: any) => {
+      data-row-action-trigger="true"
+      title={`Actions for ${rowData?.fileName || "item"}`}
+      aria-label={`Actions for ${rowData?.fileName || "item"}`}
+      onMouseDown={(e: any) => {
         e.stopPropagation();
-        selectedRowRef.current = rowData;
-        getRowMenuItems(rowData);
-        menuRef.current?.toggle(e);
       }}
+      onClick={(e: any) => openRowActionMenu(e, rowData)}
     />
   );
   //folder file icon
@@ -4004,6 +5654,7 @@ const Loan = (props: ILoanProps) => {
         return;
       }
 
+      setShowCreateFolder(false);
       setLoader(true);
       const folderPath = `${currentFolder}/${trimmedName}`;
 
@@ -4029,7 +5680,6 @@ const Loan = (props: ILoanProps) => {
 
       toastFunc("success", "Success", "Folder created successfully");
       setFolderName("");
-      setShowCreateFolder(false);
 
       const updatedItems = await fetchFolderContents(currentFolder);
       folderCacheRef.current.set(currentFolder, updatedItems);
@@ -4131,6 +5781,10 @@ const Loan = (props: ILoanProps) => {
     }
 
     try {
+      // Close popup first; keep requestFolderLoading for button/busy state.
+      isRequestFolderDialogRef.current = false;
+      setShowCreateFolder(false);
+      setIsRequestFolderDialog(false);
       setRequestFolderLoading(true);
 
       const requestList = sp.web.lists.getByTitle(listNames.loanFolderRequest);
@@ -4245,13 +5899,10 @@ const Loan = (props: ILoanProps) => {
 
       toastFunc(
         "success",
-        "Folder requested",
-        `"${requestedFolderName}" was saved to ${listNames.loanFolderRequest} (ID ${createdItemId}).`,
+        "Success",
+        "Folder request submitted successfully",
       );
       setFolderName("");
-      isRequestFolderDialogRef.current = false;
-      setShowCreateFolder(false);
-      setIsRequestFolderDialog(false);
 
       // After a successful request, return to the main loan folder list.
       await navigateToFolder("");
@@ -4267,6 +5918,7 @@ const Loan = (props: ILoanProps) => {
   const resetFileUploadState = (): void => {
     preserveFileUploadStateOnOpenRef.current = false;
     setUploadFiles([]);
+    setUploadEmptyFolders([]);
     setUploadDragOver(false);
     setUploadTagTermIds([]);
     setFileUploading(false);
@@ -4281,6 +5933,9 @@ const Loan = (props: ILoanProps) => {
     if (fileUploadInputRef.current) {
       fileUploadInputRef.current.value = "";
     }
+    if (folderUploadInputRef.current) {
+      folderUploadInputRef.current.value = "";
+    }
   };
 
   const closeFileUploadDialog = (): void => {
@@ -4289,8 +5944,8 @@ const Loan = (props: ILoanProps) => {
     setShowFileUpload(false);
   };
 
-  const closeEditTagDialog = (): void => {
-    if (editTagSaving) return;
+  const closeEditTagDialog = (allowWhileSaving = false): void => {
+    if (editTagSaving && !allowWhileSaving) return;
     setShowEditTagDialog(false);
     setEditTagTarget(null);
     setEditTagCategory(null);
@@ -4356,41 +6011,43 @@ const Loan = (props: ILoanProps) => {
       return;
     }
 
-    setEditTagSaving(true);
+    const targetId = editTagTarget.id;
+    const category = editTagCategory;
+    const termIds = [...(editTagTermIds[category] || [])];
+    const trees = editTagTrees;
+    const fields = editTagFields;
+
     try {
-      const tags = buildTaxonomyTags(
-        editTagTermIds[editTagCategory] || [],
-        editTagCategory,
-        editTagTrees,
-        editTagFields,
-      );
+      // Close popup first, then force page loader to paint before tag write.
+      flushSync(() => {
+        closeEditTagDialog(true);
+        setEditTagSaving(true);
+        setLoader(true);
+      });
+
+      const tags = buildTaxonomyTags(termIds, category, trees, fields);
       await updateTaxonomyFieldOnListItem(
-        editTagTarget.id,
-        editTagFields[editTagCategory],
+        targetId,
+        fields[category],
         tags,
       );
 
-      const rowField = TAXONOMY_CATEGORY_ROW_FIELD[editTagCategory];
+      const rowField = TAXONOMY_CATEGORY_ROW_FIELD[category];
       const tagUpdates = {
-        [rowField]: buildTaxonomyDisplayValue(
-          editTagTermIds[editTagCategory] || [],
-          editTagCategory,
-          editTagTrees,
-        ),
+        [rowField]: buildTaxonomyDisplayValue(termIds, category, trees),
       };
 
       const levelPath = currentFolder;
       const cachedItems =
         folderCacheRef.current.get(levelPath) ?? displayItems;
       const updatedItems = cachedItems.map((item) =>
-        item.id === editTagTarget.id ? { ...item, ...tagUpdates } : item,
+        item.id === targetId ? { ...item, ...tagUpdates } : item,
       );
 
       folderCacheRef.current.set(levelPath, updatedItems);
       setDisplayItems(applyFilter(updatedItems, filter));
 
       toastFunc("success", "Success", "Tags updated successfully");
-      closeEditTagDialog();
     } catch (error) {
       console.error("saveEditTags error:", error);
       toastFunc(
@@ -4400,7 +6057,137 @@ const Loan = (props: ILoanProps) => {
       );
     } finally {
       setEditTagSaving(false);
+      setLoader(false);
     }
+  };
+
+  const openRequestTagDialog = (row?: ILoanRecord | null): void => {
+    const category =
+      detectTaxonomyCategoryFromPath(currentFolder) ||
+      detectTaxonomyCategoryFromPath(
+        row?.fileRef || row?.serverRelativeUrl || "",
+      );
+
+    if (!category) {
+      toastFunc(
+        "warn",
+        "Warning",
+        "Tags can only be requested inside Asset Management, Legal, or Servicing folders",
+      );
+      return;
+    }
+
+    setRequestTagName("");
+    setRequestTagType(category);
+    setShowRequestTagDialog(true);
+  };
+
+  const closeRequestTagDialog = (allowWhileSaving = false): void => {
+    if (requestTagSaving && !allowWhileSaving) return;
+    setShowRequestTagDialog(false);
+    setRequestTagName("");
+    setRequestTagType(null);
+  };
+
+  const submitRequestTag = async (): Promise<void> => {
+    const newTag = requestTagName.trim();
+    if (!newTag) {
+      toastFunc("warn", "Validation", "Please enter a new tag name");
+      return;
+    }
+    if (!requestTagType) {
+      toastFunc("warn", "Validation", "Please select a tag type");
+      return;
+    }
+
+    const selectedTagType = requestTagType;
+
+    try {
+      // Close popup first, then force page loader to paint before SP write.
+      flushSync(() => {
+        closeRequestTagDialog(true);
+        setRequestTagSaving(true);
+        setLoader(true);
+      });
+
+      const requestList = sp.web.lists.getByTitle(listNames.tagRequest);
+
+      try {
+        await requestList.select("Id", "Title")();
+      } catch {
+        throw new Error(
+          `List '${listNames.tagRequest}' was not found on this site. Create it and try again.`,
+        );
+      }
+
+      const currentUser: any = await sp.web.currentUser.select("Id")();
+      const requestById = Number(currentUser?.Id || 0);
+      if (!requestById) {
+        throw new Error("Could not resolve the current user for RequestBy.");
+      }
+
+      const [titleField, tagTypesField, requestStatusField, requestByIdField] =
+        await Promise.all([
+          resolveListFieldInternalName(requestList, tagRequestFields.title),
+          resolveListFieldInternalName(requestList, tagRequestFields.tagTypes),
+          resolveListFieldInternalName(
+            requestList,
+            tagRequestFields.requestStatus,
+          ),
+          resolveListFieldInternalName(
+            requestList,
+            tagRequestFields.requestById,
+          ),
+        ]);
+
+      const requestPayload: Record<string, any> = {
+        [titleField]: newTag,
+        [tagTypesField]: selectedTagType,
+        [requestStatusField]: TAG_REQUEST_DEFAULT_STATUS,
+        [requestByIdField]: requestById,
+      };
+
+      const addResult: any = await requestList.items.add(requestPayload);
+      const createdItemId = Number(
+        addResult?.data?.Id || addResult?.data?.ID || addResult?.Id || 0,
+      );
+
+      if (!createdItemId) {
+        throw new Error(
+          "SharePoint did not return a created item ID. The request may not have been saved.",
+        );
+      }
+
+      toastFunc(
+        "success",
+        "Success",
+        "Tag request submitted successfully",
+      );
+    } catch (error) {
+      console.error("Submit tag request error:", error);
+      toastFunc(
+        "error",
+        "Request failed",
+        error instanceof Error
+          ? error.message
+          : "The tag request could not be submitted. Please try again.",
+      );
+    } finally {
+      setRequestTagSaving(false);
+      setLoader(false);
+    }
+  };
+
+  const bindFolderUploadInput = (input: HTMLInputElement | null): void => {
+    (
+      folderUploadInputRef as React.MutableRefObject<HTMLInputElement | null>
+    ).current = input;
+    if (!input) return;
+    // Required for Chromium folder selection dialogs.
+    input.setAttribute("webkitdirectory", "true");
+    input.setAttribute("directory", "true");
+    (input as HTMLInputElement & { webkitdirectory?: boolean }).webkitdirectory =
+      true;
   };
 
   // Load taxonomy trees when the upload dialog opens.
@@ -4414,6 +6201,7 @@ const Loan = (props: ILoanProps) => {
     setUploadTagCategory(detectTaxonomyCategoryFromPath(currentFolder));
     setUploadTagTermIds([]);
     setUploadFiles([]);
+    setUploadEmptyFolders([]);
     setUploadDragOver(false);
 
     let cancelled = false;
@@ -4440,36 +6228,63 @@ const Loan = (props: ILoanProps) => {
     };
   }, [showFileUpload, currentFolder]);
 
-  const addFilesToUpload = (files: File[]): void => {
-    if (!files.length) return;
+  const addLocalUploadItems = (
+    items: ILocalUploadFile[],
+    emptyFolders: string[] = [],
+  ): void => {
+    if (!items.length && !emptyFolders.length) return;
 
-    const nextFiles = [...uploadFiles];
     let duplicateCount = 0;
+    let skippedForLimit = 0;
 
-    for (const file of files) {
-      const isDuplicate = nextFiles.some(
-        (selectedFile) =>
-          selectedFile.name.toLowerCase() === file.name.toLowerCase() &&
-          selectedFile.size === file.size &&
-          selectedFile.lastModified === file.lastModified,
-      );
+    setUploadFiles((currentFiles) => {
+      const nextFiles = [...currentFiles];
 
-      if (isDuplicate) {
-        duplicateCount += 1;
-        continue;
+      for (const item of items) {
+        const isDuplicate = nextFiles.some(
+          (selectedFile) =>
+            selectedFile.relativeFolderPath.toLowerCase() ===
+              item.relativeFolderPath.toLowerCase() &&
+            selectedFile.file.name.toLowerCase() ===
+              item.file.name.toLowerCase() &&
+            selectedFile.file.size === item.file.size &&
+            selectedFile.file.lastModified === item.file.lastModified,
+        );
+
+        if (isDuplicate) {
+          duplicateCount += 1;
+          continue;
+        }
+
+        if (nextFiles.length >= MAX_LOCAL_UPLOAD_FILES) {
+          skippedForLimit += 1;
+          continue;
+        }
+
+        nextFiles.push(item);
       }
 
-      if (nextFiles.length >= 5) break;
-      nextFiles.push(file);
+      return nextFiles;
+    });
+
+    if (emptyFolders.length) {
+      setUploadEmptyFolders((current) =>
+        Array.from(
+          new Set([
+            ...current,
+            ...emptyFolders
+              .map((path) => normalizeFolderPath(path))
+              .filter(Boolean),
+          ]),
+        ),
+      );
     }
 
-    setUploadFiles(nextFiles);
-
-    if (files.length - duplicateCount > 5 - uploadFiles.length) {
+    if (skippedForLimit) {
       toastFunc(
         "warn",
         "Maximum files reached",
-        "You can upload a maximum of 5 files at a time.",
+        `You can upload a maximum of ${MAX_LOCAL_UPLOAD_FILES} files at a time.`,
       );
     } else if (duplicateCount) {
       toastFunc(
@@ -4486,24 +6301,95 @@ const Loan = (props: ILoanProps) => {
     e.preventDefault();
     e.stopPropagation();
     setUploadDragOver(false);
-    const files = e.dataTransfer.files;
-    if (!files?.length) return;
-    addFilesToUpload(Array.from(files));
+    if (fileUploading) return;
+
+    void (async () => {
+      try {
+        const { files, emptyFolders } =
+          await collectLocalUploadFilesFromDataTransfer(e.dataTransfer);
+        if (!files.length && !emptyFolders.length) return;
+        addLocalUploadItems(files, emptyFolders);
+      } catch (error) {
+        console.error("Failed to read dropped files/folders:", error);
+        toastFunc(
+          "error",
+          "Error",
+          "Could not read the dropped files or folders. Please try again.",
+        );
+      }
+    })();
   };
 
   const onUploadFileInputChange = (
     e: React.ChangeEvent<HTMLInputElement>,
   ): void => {
     const files = e.target.files;
-    if (!files?.length) return;
-    addFilesToUpload(Array.from(files));
+    if (!files?.length) {
+      e.target.value = "";
+      return;
+    }
+
+    addLocalUploadItems(
+      Array.from(files).map((file) =>
+        buildLocalUploadFile(file, getRelativeFolderPathFromFile(file)),
+      ),
+    );
     e.target.value = "";
   };
 
-  // Upload up to five files with the same sponsor and managed metadata tags.
+  const ensureUploadFolderHierarchy = async (
+    destinationFolder: string,
+    relativeFolderPaths: string[],
+    sponsorId: number | null,
+  ): Promise<void> => {
+    const orderedPaths = expandRelativeFolderPaths(relativeFolderPaths);
+    if (!orderedPaths.length) return;
+
+    for (const relativePath of orderedPaths) {
+      const fullPath = `${normalizeSharePointPath(destinationFolder)}/${relativePath}`;
+      setUploadProgress((currentProgress) => ({
+        ...currentProgress,
+        currentFileName: `Creating folder: ${relativePath}`,
+      }));
+
+      try {
+        await sp.web.folders.addUsingPath(fullPath);
+
+        if (sponsorId && sponsorId > 0) {
+          try {
+            const folderItem: any = await sp.web
+              .getFolderByServerRelativePath(fullPath)
+              .listItemAllFields();
+            const folderItemId = Number(folderItem?.Id ?? folderItem?.ID);
+            if (folderItemId) {
+              await sp.web.lists
+                .getByTitle(listNames.loan)
+                .items.getById(folderItemId)
+                .update(buildSponsorLookupUpdatePayload(sponsorId));
+            }
+          } catch (sponsorError) {
+            console.warn(
+              `Folder created but sponsor could not be set for ${fullPath}:`,
+              sponsorError,
+            );
+          }
+        }
+      } catch (error) {
+        if (!isSharePointNameConflictError(error)) {
+          throw error;
+        }
+      }
+    }
+  };
+
+  // Upload selected files/folders while preserving relative hierarchy.
   const confirmFileUpload = async (): Promise<void> => {
-    if (!uploadFiles.length) {
-      toastFunc("warn", "Validation", "Please select at least one file");
+    if (!uploadFiles.length && !uploadEmptyFolders.length) {
+      toastFunc(
+        "warn",
+        "Validation",
+        "Please select at least one file or folder",
+      );
       return;
     }
     if (!currentFolder) {
@@ -4511,45 +6397,102 @@ const Loan = (props: ILoanProps) => {
       return;
     }
 
-    // Block re-upload of files that already exist in the current folder.
-    const folderItems =
-      folderCacheRef.current.get(currentFolder) || displayItems;
-    const existingFileNames = new Set(
-      folderItems
-        .filter(
-          (item) =>
-            item.folderType !== 1 &&
-            !item.isHyperlink &&
-            !!String(item.fileName || "").trim(),
-        )
-        .map((item) => String(item.fileName).trim().toLowerCase()),
-    );
-    const alreadyUploadedFiles = uploadFiles.filter((file) =>
-      existingFileNames.has(file.name.trim().toLowerCase()),
-    );
-
-    if (alreadyUploadedFiles.length) {
-      toastFunc(
-        "error",
-        "File already uploaded",
-        alreadyUploadedFiles.length === 1
-          ? `"${alreadyUploadedFiles[0].name}" is already uploaded to this folder.`
-          : `${alreadyUploadedFiles
-              .map((file) => `"${file.name}"`)
-              .join(", ")} ${
-              alreadyUploadedFiles.length === 1 ? "is" : "are"
-            } already uploaded to this folder.`,
-      );
-      return;
-    }
-
     try {
+      // Fresh listing so same-name file/folder conflicts are not missed from cache.
+      let folderItems =
+        folderCacheRef.current.get(currentFolder) || displayItems;
+      try {
+        folderItems = await fetchFolderContents(currentFolder);
+        folderCacheRef.current.set(currentFolder, folderItems);
+      } catch (listError) {
+        console.warn(
+          "Could not refresh folder before upload conflict check:",
+          listError,
+        );
+      }
+
+      const existingByName = new Map<string, "file" | "folder">();
+      folderItems.forEach((item) => {
+        const name = String(item.fileName || "").trim().toLowerCase();
+        if (!name) return;
+        existingByName.set(name, item.folderType === 1 ? "folder" : "file");
+      });
+
+      const conflictingFiles: string[] = [];
+      const conflictingFolders: string[] = [];
+
+      // Standalone files uploaded into the current folder.
+      uploadFiles.forEach((item) => {
+        if (item.relativeFolderPath) return;
+        const name = item.file.name.trim();
+        const key = name.toLowerCase();
+        if (!key || !existingByName.has(key)) return;
+        if (!conflictingFiles.includes(name)) {
+          conflictingFiles.push(name);
+        }
+      });
+
+      // Top-level folder names from folder uploads / empty folders.
+      const topLevelFolderNames = new Set<string>();
+      [...uploadEmptyFolders, ...uploadFiles.map((item) => item.relativeFolderPath)]
+        .map((path) => normalizeFolderPath(path).split("/")[0] || "")
+        .map((name) => name.trim())
+        .filter(Boolean)
+        .forEach((name) => topLevelFolderNames.add(name));
+
+      topLevelFolderNames.forEach((name) => {
+        const key = name.toLowerCase();
+        if (!existingByName.has(key)) return;
+        if (!conflictingFolders.includes(name)) {
+          conflictingFolders.push(name);
+        }
+      });
+
+      if (conflictingFiles.length || conflictingFolders.length) {
+        const parts: string[] = [];
+        if (conflictingFiles.length === 1) {
+          parts.push(
+            `A file named "${conflictingFiles[0]}" already exists in this folder.`,
+          );
+        } else if (conflictingFiles.length > 1) {
+          parts.push(
+            `These files already exist in this folder: ${conflictingFiles
+              .map((name) => `"${name}"`)
+              .join(", ")}.`,
+          );
+        }
+        if (conflictingFolders.length === 1) {
+          parts.push(
+            `A folder named "${conflictingFolders[0]}" already exists in this folder.`,
+          );
+        } else if (conflictingFolders.length > 1) {
+          parts.push(
+            `These folders already exist in this folder: ${conflictingFolders
+              .map((name) => `"${name}"`)
+              .join(", ")}.`,
+          );
+        }
+
+        toastFunc(
+          "error",
+          conflictingFolders.length && !conflictingFiles.length
+            ? "Folder already exists"
+            : conflictingFiles.length && !conflictingFolders.length
+              ? "File already exists"
+              : "Name already exists",
+          `${parts.join(" ")} Please rename or choose a different item.`,
+        );
+        return;
+      }
+
       setShowFileUpload(false);
       setFileUploading(true);
       setUploadProgress({
         completed: 0,
-        total: uploadFiles.length,
-        currentFileName: uploadFiles[0]?.name || "",
+        total: Math.max(uploadFiles.length, 1),
+        currentFileName: uploadFiles[0]
+          ? getLocalUploadDisplayPath(uploadFiles[0])
+          : "Preparing folders…",
         successCount: 0,
         failCount: 0,
         phase: "uploading",
@@ -4561,33 +6504,52 @@ const Loan = (props: ILoanProps) => {
       const taxonomyTags =
         uploadTagCategory && uploadTagTermIds.length
           ? buildTaxonomyTags(
-          uploadTagTermIds,
-          uploadTagCategory,
-          uploadTagTrees,
-          uploadTagFields,
+              uploadTagTermIds,
+              uploadTagCategory,
+              uploadTagTrees,
+              uploadTagFields,
             )
           : [];
-      const failedFiles: Array<{ file: File; message: string }> = [];
+      const failedFiles: Array<{ item: ILocalUploadFile; message: string }> =
+        [];
       let uploadedCount = 0;
 
+      const relativeFolderPaths = expandRelativeFolderPaths([
+        ...uploadEmptyFolders,
+        ...uploadFiles.map((item) => item.relativeFolderPath),
+      ]);
+
+      if (relativeFolderPaths.length) {
+        await ensureUploadFolderHierarchy(
+          currentFolder,
+          relativeFolderPaths,
+          sponsorId,
+        );
+      }
+
       for (let fileIndex = 0; fileIndex < uploadFiles.length; fileIndex += 1) {
-        const file = uploadFiles[fileIndex];
+        const item = uploadFiles[fileIndex];
+        const displayPath = getLocalUploadDisplayPath(item);
+        const destinationFolder = item.relativeFolderPath
+          ? `${normalizeSharePointPath(currentFolder)}/${item.relativeFolderPath}`
+          : normalizeSharePointPath(currentFolder);
+
         setUploadProgress((currentProgress) => ({
           ...currentProgress,
-          currentFileName: file.name,
+          currentFileName: displayPath,
         }));
 
         try {
           // overwrite=false so SharePoint rejects an existing same-name file.
           const result = await sp.web
-            .getFolderByServerRelativePath(currentFolder)
-            .files.add(file.name, file, false);
+            .getFolderByServerRelativePath(destinationFolder)
+            .files.add(item.file.name, item.file, false);
 
           const fileItem: any = await result.file.listItemAllFields();
           const itemId = Number(fileItem.Id ?? fileItem.ID);
           if (!itemId) {
             throw new Error(
-              `Could not resolve the list item ID for "${file.name}"`,
+              `Could not resolve the list item ID for "${displayPath}"`,
             );
           }
 
@@ -4604,21 +6566,13 @@ const Loan = (props: ILoanProps) => {
 
           uploadedCount += 1;
         } catch (error) {
-          console.error(`File upload failed for ${file.name}:`, error);
-          const rawMessage = [
-            String((error as any)?.message || ""),
-            String((error as any)?.data?.responseBody || ""),
-            String(error || ""),
-          ].join(" ");
-          const isAlreadyUploaded =
-            /already exists|same name|duplicate|1837|0x800700b7|-2130575257/i.test(
-              rawMessage,
-            );
+          console.error(`File upload failed for ${displayPath}:`, error);
+          const isAlreadyUploaded = isSharePointNameConflictError(error);
 
           failedFiles.push({
-            file,
+            item,
             message: isAlreadyUploaded
-              ? `"${file.name}" is already uploaded to this folder.`
+              ? `"${displayPath}" is already uploaded to this folder.`
               : error instanceof Error
                 ? error.message
                 : "Upload failed",
@@ -4635,14 +6589,14 @@ const Loan = (props: ILoanProps) => {
 
       setUploadProgress((currentProgress) => ({
         ...currentProgress,
-        completed: uploadFiles.length,
+        completed: Math.max(uploadFiles.length, 1),
         successCount: uploadedCount,
         failCount: failedFiles.length,
         phase: "complete",
       }));
       await new Promise((resolve) => setTimeout(resolve, 800));
 
-      if (uploadedCount) {
+      if (uploadedCount || relativeFolderPaths.length) {
         const updatedItems = await fetchFolderContents(currentFolder);
         folderCacheRef.current.set(currentFolder, updatedItems);
         invalidateLoanTreeCacheForPath(currentFolder);
@@ -4650,7 +6604,8 @@ const Loan = (props: ILoanProps) => {
       }
 
       if (failedFiles.length) {
-        setUploadFiles(failedFiles.map(({ file }) => file));
+        setUploadFiles(failedFiles.map(({ item }) => item));
+        setUploadEmptyFolders([]);
         preserveFileUploadStateOnOpenRef.current = true;
         setShowFileUpload(true);
         const allAlreadyUploaded = failedFiles.every((item) =>
@@ -4670,16 +6625,23 @@ const Loan = (props: ILoanProps) => {
                   uploadedCount === 1 ? "file was" : "files were"
                 } uploaded. ${failedFiles.length} failed and remain selected.`
               : `Could not upload: ${failedFiles
-                  .map(({ file }) => file.name)
+                  .map(({ item }) => getLocalUploadDisplayPath(item))
                   .join(", ")}`,
         );
       } else {
+        const folderNote = relativeFolderPaths.length
+          ? ` Folder structure preserved (${relativeFolderPaths.length} ${
+              relativeFolderPaths.length === 1 ? "folder" : "folders"
+            }).`
+          : "";
         toastFunc(
           "success",
           "Success",
-          `${uploadedCount} ${
-            uploadedCount === 1 ? "file was" : "files were"
-          } uploaded successfully.`,
+          uploadedCount
+            ? `${uploadedCount} ${
+                uploadedCount === 1 ? "file was" : "files were"
+              } uploaded successfully.${folderNote}`
+            : `Folder structure created successfully.${folderNote}`,
         );
         resetFileUploadState();
         setShowFileUpload(false);
@@ -4702,7 +6664,7 @@ const Loan = (props: ILoanProps) => {
   const closeDeleteDialog = (): void => {
     if (deleteLoading) return;
     setshowDeleteDialog(false);
-    setDeleteTarget(null);
+    setDeleteTargets([]);
   };
 
   const getSourceFileMappingIds = async (
@@ -4726,6 +6688,173 @@ const Loan = (props: ILoanProps) => {
     }
 
     return mappingIds.filter((mappingId) => mappingId > 0);
+  };
+
+  // Collect library item IDs under a folder (RecursiveAll) before recycle.
+  const getDescendantLibraryItemIds = async (
+    folderServerRelativeUrl: string,
+  ): Promise<number[]> => {
+    const folderPath = normalizeSharePointPath(folderServerRelativeUrl);
+    if (!folderPath) return [];
+
+    const list = sp.web.lists.getByTitle(listNames.loan);
+    const ids: number[] = [];
+    let pagingToken: string | undefined;
+
+    try {
+      do {
+        const response: any = await list.renderListDataAsStream({
+          ViewXml: `
+            <View Scope="RecursiveAll">
+              <Query>
+                <OrderBy>
+                  <FieldRef Name="ID" Ascending="TRUE" />
+                </OrderBy>
+              </Query>
+              <ViewFields>
+                <FieldRef Name="ID" />
+              </ViewFields>
+              <RowLimit Paged="TRUE">500</RowLimit>
+            </View>
+          `,
+          FolderServerRelativeUrl: folderPath,
+          Paging: pagingToken,
+        });
+
+        (response.Row || []).forEach((row: any) => {
+          const id = Number(row?.ID || row?.Id || 0);
+          if (id > 0) ids.push(id);
+        });
+
+        pagingToken = response.NextHref
+          ? response.NextHref.split("?")[1]
+          : undefined;
+      } while (pagingToken);
+    } catch (error) {
+      console.warn(
+        `Could not list descendants for mapping cleanup: ${folderPath}`,
+        error,
+      );
+    }
+
+    return Array.from(new Set(ids));
+  };
+
+  // Destination-side mappings that live under a deleted folder path.
+  const getDestinationFolderMappingIds = async (
+    folderServerRelativeUrl: string,
+  ): Promise<number[]> => {
+    const folderPath = normalizeSharePointPath(folderServerRelativeUrl);
+    const destinationLoan =
+      mainFolders
+        .filter(
+          (loan) =>
+            !!loan.fileRef &&
+            isFolderDescendantOrSelf(loan.fileRef, folderPath),
+        )
+        .sort(
+          (left, right) =>
+            normalizeSharePointPath(right.fileRef).length -
+            normalizeSharePointPath(left.fileRef).length,
+        )[0] || null;
+
+    if (!destinationLoan?.id || !destinationLoan.fileRef) {
+      return [];
+    }
+
+    const loanPath = normalizeSharePointPath(destinationLoan.fileRef);
+    if (!isFolderDescendantOrSelf(loanPath, folderPath)) {
+      return [];
+    }
+
+    const relativeFolderPath = folderPath
+      .substring(loanPath.length)
+      .replace(/^\/+|\/+$/g, "");
+
+    // Root loan delete is not expected here; avoid wiping the whole loan's mappings.
+    if (!relativeFolderPath) {
+      return [];
+    }
+
+    const mappingList = sp.web.lists.getByTitle(listNames.loanFileMapping);
+    const mappingIds: number[] = [];
+    try {
+      let paged = await mappingList.items
+        .select("Id", "RelativeFolderPath")
+        .filter(
+          `DestinationLoanItemId eq ${Number(destinationLoan.id)} and IsActive eq 1`,
+        )
+        .top(5000)
+        .getPaged();
+
+      const collectMatching = (rows: any[]): void => {
+        rows.forEach((mapping: any) => {
+          const path = String(mapping?.RelativeFolderPath || "")
+            .replace(/^\/+|\/+$/g, "")
+            .trim();
+          if (
+            path === relativeFolderPath ||
+            path.startsWith(`${relativeFolderPath}/`)
+          ) {
+            const id = Number(mapping?.Id || 0);
+            if (id > 0) mappingIds.push(id);
+          }
+        });
+      };
+
+      collectMatching(paged.results);
+      while (paged.hasNext) {
+        paged = await paged.getNext();
+        collectMatching(paged.results);
+      }
+    } catch (error) {
+      console.warn(
+        `Could not load destination mappings for cleanup under "${relativeFolderPath}":`,
+        error,
+      );
+    }
+
+    return Array.from(new Set(mappingIds));
+  };
+
+  const collectMappingIdsForDelete = async (
+    row: ILoanRecord,
+    itemPath: string,
+    sourceFileItemId: number,
+    isFolder: boolean,
+  ): Promise<number[]> => {
+    const mappingIdSet = new Set<number>();
+
+    const addIds = (ids: number[]): void => {
+      ids.forEach((id) => {
+        if (id > 0) mappingIdSet.add(id);
+      });
+    };
+
+    // Direct source mappings for this file/folder (hyperlinked as source).
+    if (sourceFileItemId > 0) {
+      addIds(await getSourceFileMappingIds(sourceFileItemId));
+    }
+
+    // Also remove the selected row's own mapping id when present.
+    const rowMappingId = Number(row.mappingId || 0);
+    if (rowMappingId > 0) {
+      mappingIdSet.add(rowMappingId);
+    }
+
+    if (isFolder && itemPath) {
+      // Source-side: nested files/folders under this folder may also be hyperlinked.
+      const descendantIds = await getDescendantLibraryItemIds(itemPath);
+      for (const descendantId of descendantIds) {
+        if (descendantId === sourceFileItemId) continue;
+        addIds(await getSourceFileMappingIds(descendantId));
+      }
+
+      // Destination-side: virtual hyperlinks listed under this parent folder.
+      addIds(await getDestinationFolderMappingIds(itemPath));
+    }
+
+    return Array.from(mappingIdSet);
   };
 
   const deleteSourceFileMappings = async (
@@ -4763,104 +6892,331 @@ const Loan = (props: ILoanProps) => {
     return { deleted, deactivated, failed };
   };
 
-  // Delete a file or folder from the SharePoint library (recycle bin).
+  const resolveDeleteItemPath = async (
+    row: ILoanRecord,
+  ): Promise<{ itemId: number; itemPath: string }> => {
+    const itemId = Number(row.id || 0);
+    const cachedPath = normalizeSharePointPath(
+      row.fileRef || row.serverRelativeUrl || "",
+    );
+
+    if (itemId > 0) {
+      try {
+        const item: any = await sp.web.lists
+          .getByTitle(listNames.loan)
+          .items.getById(itemId)
+          .select("Id", "FileRef", "FileLeafRef", "FSObjType")();
+        const livePath = normalizeSharePointPath(
+          String(item?.FileRef || cachedPath),
+        );
+        if (livePath) {
+          return { itemId, itemPath: livePath };
+        }
+      } catch (error) {
+        console.warn(
+          "Could not resolve live SharePoint path for delete; using cached path.",
+          error,
+        );
+      }
+    }
+
+    return { itemId, itemPath: cachedPath };
+  };
+
+  const getLibraryFileHandle = (itemId: number, itemPath: string) => {
+    if (itemId > 0) {
+      return sp.web.lists.getByTitle(listNames.loan).items.getById(itemId).file;
+    }
+    return sp.web.getFileByServerRelativePath(itemPath);
+  };
+
+  // Discard checkout/lock so Excel/Word files can be deleted reliably.
+  const ensureOfficeFileUnlocked = async (
+    itemId: number,
+    itemPath: string,
+  ): Promise<string> => {
+    let resolvedPath = normalizeSharePointPath(itemPath);
+    if (!itemId && !resolvedPath) return resolvedPath;
+
+    try {
+      const file = getLibraryFileHandle(itemId, resolvedPath);
+      const info: any = await file.select(
+        "CheckOutType",
+        "ServerRelativeUrl",
+        "Name",
+      )();
+      if (info?.ServerRelativeUrl) {
+        resolvedPath = normalizeSharePointPath(String(info.ServerRelativeUrl));
+      }
+
+      // CheckOutType: 0 = online, 1 = offline, 2 = none
+      const checkOutType = Number(info?.CheckOutType ?? 2);
+      if (checkOutType === 2) {
+        return resolvedPath;
+      }
+
+      try {
+        await getLibraryFileHandle(itemId, resolvedPath).undoCheckout();
+      } catch (undoError) {
+        console.warn("undoCheckout failed; trying discard check-in:", undoError);
+        try {
+          // CheckinType.Overwrite = 2 discards the checkout.
+          await getLibraryFileHandle(itemId, resolvedPath).checkin(
+            "Discarded checkout to allow delete",
+            2,
+          );
+        } catch (checkinError) {
+          console.warn("discard check-in failed:", checkinError);
+        }
+      }
+    } catch (error) {
+      // Best effort only; delete may still succeed by item ID.
+      console.warn("ensureOfficeFileUnlocked skipped:", error);
+    }
+
+    return resolvedPath;
+  };
+
+  const recycleLibraryItem = async (
+    itemId: number,
+    itemPath: string,
+    isFolder: boolean,
+  ): Promise<void> => {
+    // Prefer item ID so deletes still work after Excel/Word rename.
+    if (itemId > 0) {
+      try {
+        await sp.web.lists
+          .getByTitle(listNames.loan)
+          .items.getById(itemId)
+          .recycle();
+        return;
+      } catch (error) {
+        // Fall back to path-based recycle for older items / edge cases.
+        if (!itemPath) throw error;
+        console.warn(
+          "Delete by item ID failed; retrying with server-relative path.",
+          error,
+        );
+      }
+    }
+
+    if (!itemPath) {
+      throw new Error("Missing SharePoint path for delete");
+    }
+
+    if (isFolder) {
+      await sp.web.getFolderByServerRelativePath(itemPath).recycle();
+      return;
+    }
+
+    await sp.web.getFileByServerRelativePath(itemPath).recycle();
+  };
+
+  const recycleLibraryItemWithUnlock = async (
+    itemId: number,
+    itemPath: string,
+    isFolder: boolean,
+  ): Promise<string> => {
+    let resolvedPath = normalizeSharePointPath(itemPath);
+
+    if (!isFolder) {
+      resolvedPath = await ensureOfficeFileUnlocked(itemId, resolvedPath);
+    }
+
+    let lastError: unknown;
+
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      try {
+        await recycleLibraryItem(itemId, resolvedPath, isFolder);
+        return resolvedPath;
+      } catch (error) {
+        lastError = error;
+
+        if (
+          !isFolder &&
+          itemId > 0 &&
+          isSharePointFileNotFoundError(error)
+        ) {
+          await sp.web.lists
+            .getByTitle(listNames.loan)
+            .items.getById(itemId)
+            .recycle();
+          return resolvedPath;
+        }
+
+        if (!isFolder && isSharePointFileLockError(error) && attempt < 3) {
+          resolvedPath = await ensureOfficeFileUnlocked(itemId, resolvedPath);
+          await new Promise((resolve) =>
+            setTimeout(resolve, 700 * attempt),
+          );
+          continue;
+        }
+
+        throw error;
+      }
+    }
+
+    throw lastError;
+  };
+
+  const deleteOneLibraryItem = async (
+    row: ILoanRecord,
+  ): Promise<{ itemName: string; itemPath: string; mappingFailed: number }> => {
+    const isFolder = row.folderType === 1;
+    const itemName = row.fileName || (isFolder ? "folder" : "file");
+    let itemPath = normalizeSharePointPath(
+      row.fileRef || row.serverRelativeUrl || "",
+    );
+    let sourceFileItemId = Number(row.id || 0);
+
+    const resolved = await resolveDeleteItemPath(row);
+    itemPath = resolved.itemPath || itemPath;
+    sourceFileItemId = resolved.itemId || sourceFileItemId;
+
+    if (!itemPath && sourceFileItemId <= 0) {
+      throw new Error(`Could not resolve "${itemName}" to delete`);
+    }
+
+    // Collect LoanFileMapping rows before recycle (needs live folder path/ids).
+    // Folder delete also removes nested source mappings + destination hyperlinks
+    // under that parent so linked files/folders do not stay visible.
+    const mappingIds = await collectMappingIdsForDelete(
+      row,
+      itemPath,
+      sourceFileItemId,
+      isFolder,
+    );
+
+    itemPath = await recycleLibraryItemWithUnlock(
+      sourceFileItemId,
+      itemPath,
+      isFolder,
+    );
+
+    const mappingCleanup = mappingIds.length
+      ? await deleteSourceFileMappings(mappingIds)
+      : { deleted: 0, deactivated: 0, failed: 0 };
+
+    await logActivity({
+      title: itemName,
+      action: "Delete",
+      fromPath: itemPath,
+      toPath: "",
+      result: mappingCleanup.failed ? "Failed" : "Success",
+    });
+
+    return {
+      itemName,
+      itemPath,
+      mappingFailed: mappingCleanup.failed,
+    };
+  };
+
+  // Delete one or more files/folders from the SharePoint library (recycle bin).
   const confirmDeleteItem = async (): Promise<void> => {
-    const row = deleteTarget || selectedRowRef.current;
-    if (!row?.fileRef) {
+    const rows = getBulkActionItems(
+      deleteTargets.length
+        ? deleteTargets
+        : selectedRowRef.current
+          ? [selectedRowRef.current]
+          : [],
+    );
+    if (!rows.length) {
       toastFunc("error", "Error", "Invalid item selected");
       return;
     }
 
-    const isFolder = row.folderType === 1;
-    const itemName = row.fileName || (isFolder ? "folder" : "file");
-    const itemPath = row.fileRef;
-    const sourceFileItemId = Number(row.id || 0);
-
-    // Clear selection before the async call to avoid stale ref race conditions.
     selectedRowRef.current = null;
+    clearTableSelection();
 
     try {
-      setDeleteLoading(true);
-      const mappingIds =
-        !isFolder && sourceFileItemId > 0
-          ? await getSourceFileMappingIds(sourceFileItemId)
-          : [];
-
-      if (isFolder) {
-        await sp.web.getFolderByServerRelativePath(itemPath).recycle();
-      } else {
-        await sp.web.getFileByServerRelativePath(itemPath).recycle();
-      }
-
-      const mappingCleanup = mappingIds.length
-        ? await deleteSourceFileMappings(mappingIds)
-        : { deleted: 0, deactivated: 0, failed: 0 };
-
-      await logActivity({
-        title: itemName,
-        action: "Delete",
-        fromPath: itemPath,
-        toPath: "",
-        result: mappingCleanup.failed ? "Failed" : "Success",
+      // Close popup first, then force page loader to paint before delete work.
+      flushSync(() => {
+        setshowDeleteDialog(false);
+        setDeleteTargets([]);
+        setDeleteLoading(true);
+        setLoader(true);
       });
 
-      if (mappingCleanup.failed) {
+      let successCount = 0;
+      let mappingFailedTotal = 0;
+      const failedNames: string[] = [];
+
+      for (const row of rows) {
+        try {
+          const result = await deleteOneLibraryItem(row);
+          successCount += 1;
+          mappingFailedTotal += result.mappingFailed;
+        } catch (error) {
+          console.error("confirmDeleteItem item error:", error);
+          failedNames.push(row.fileName || "item");
+          await logActivity({
+            title: row.fileName || "item",
+            action: "Delete",
+            fromPath: row.fileRef || "",
+            toPath: "",
+            result: "Failed",
+          });
+        }
+      }
+
+      if (successCount) {
+        // Clear all folder caches so linked destinations do not keep deleted rows.
+        folderCacheRef.current.clear();
+        if (!currentFolder) {
+          await getLoanData(drpdown.sponsor, false);
+        } else {
+          invalidateLoanTreeCacheForPath(currentFolder);
+          const items = await fetchFolderContents(currentFolder);
+          folderCacheRef.current.set(
+            normalizeSharePointPath(currentFolder),
+            items,
+          );
+          await refreshCurrentView();
+        }
+      }
+
+      if (failedNames.length && successCount) {
         toastFunc(
           "error",
-          "File deleted; mapping cleanup incomplete",
-          `${mappingCleanup.failed} mapping ${
-            mappingCleanup.failed === 1 ? "record could" : "records could"
-          } not be removed or deactivated.`,
+          "Delete partially completed",
+          `${successCount} deleted. Failed: ${failedNames.join(", ")}`,
+        );
+      } else if (failedNames.length) {
+        toastFunc(
+          "error",
+          "Error",
+          failedNames.length === 1
+            ? `Failed to delete "${failedNames[0]}"`
+            : `Failed to delete ${failedNames.length} items`,
+        );
+      } else if (mappingFailedTotal) {
+        toastFunc(
+          "error",
+          "Deleted; mapping cleanup incomplete",
+          `${mappingFailedTotal} mapping records could not be cleaned up.`,
         );
       } else {
-        const cleanedMappingCount =
-          mappingCleanup.deleted + mappingCleanup.deactivated;
         toastFunc(
           "success",
           "Success",
-          `"${itemName}" moved to the recycle bin${
-            cleanedMappingCount
-              ? ` and ${cleanedMappingCount} mapping ${
-                  cleanedMappingCount === 1 ? "record was" : "records were"
-                } removed`
-              : ""
-          }`,
+          successCount === 1
+            ? `"${rows[0].fileName}" moved to the recycle bin`
+            : `${successCount} items moved to the recycle bin`,
         );
-      }
-
-      setshowDeleteDialog(false);
-      setDeleteTarget(null);
-
-      if (mappingIds.length) {
-        clearFolderCaches();
-      }
-
-      // Refresh the current folder / dashboard list.
-      if (!currentFolder) {
-        await getLoanData(drpdown.sponsor, false);
-      } else {
-        folderCacheRef.current.delete(currentFolder);
-        invalidateLoanTreeCacheForPath(currentFolder);
-        const items = await fetchFolderContents(currentFolder);
-        folderCacheRef.current.set(currentFolder, items);
-        await refreshCurrentView();
       }
     } catch (error) {
       console.error("confirmDeleteItem error:", error);
-      await logActivity({
-        title: itemName,
-        action: "Delete",
-        fromPath: itemPath,
-        toPath: "",
-        result: "Failed",
-      });
       toastFunc(
         "error",
-        "Error",
-        `Failed to delete ${isFolder ? "folder" : "file"}`,
+        isSharePointFileLockError(error) ? "File is still open" : "Error",
+        isSharePointFileLockError(error)
+          ? "One or more files are still open in Excel/Word. Close them and try again."
+          : getSharePointErrorMessage(error) || "Failed to delete",
       );
     } finally {
       setDeleteLoading(false);
+      setLoader(false);
     }
   };
 
@@ -4894,19 +7250,22 @@ const Loan = (props: ILoanProps) => {
       toastFunc("error", "Error", "Failed to open share dialog");
     }
   };
-  // Hyperlink a source file into another loan under the same sponsor.
+  // Hyperlink source file(s)/folder(s) into another loan under the same sponsor.
   const closeHyperlinkDialog = (allowWhileLoading = false): void => {
     if (hyperlinkLoading && !allowWhileLoading) return;
     setShowHyperlinkDialog(false);
     setHyperlinkTarget(null);
+    setHyperlinkTargets([]);
     setHyperlinkSourceLoan(null);
     setHyperlinkLoanOptions([]);
     setSelectedHyperlinkLoans([]);
   };
 
-  const openHyperlinkDialog = (file: ILoanRecord): void => {
-    const sourcePath = normalizeSharePointPath(file.fileRef);
-    const sourceLoan =
+  const resolveHyperlinkSourceLoan = (
+    item: ILoanRecord,
+  ): ILoanRecord | null => {
+    const sourcePath = normalizeSharePointPath(item.fileRef);
+    return (
       mainFolders
         .filter(
           (loan) =>
@@ -4917,16 +7276,130 @@ const Loan = (props: ILoanProps) => {
           (left, right) =>
             normalizeSharePointPath(right.fileRef).length -
             normalizeSharePointPath(left.fileRef).length,
-        )[0] || null;
-    const sponsorId = Number(
-      sourceLoan?.sponsor?.id ?? file.sponsor?.id ?? 0,
+        )[0] || null
     );
+  };
 
-    if (!sourceLoan || !sponsorId) {
+  const resolveHyperlinkItemId = async (
+    item: ILoanRecord,
+  ): Promise<ILoanRecord> => {
+    if (Number(item.id) > 0) {
+      return isFolderRecord(item) ? { ...item, folderType: 1 } : item;
+    }
+
+    const itemPath = normalizeSharePointPath(
+      item.fileRef || item.serverRelativeUrl || "",
+    );
+    if (!itemPath) return item;
+
+    try {
+      if (isFolderRecord(item)) {
+        const folder: any = await sp.web
+          .getFolderByServerRelativePath(itemPath)
+          .select("ListItemAllFields/Id")
+          .expand("ListItemAllFields")();
+        const folderId = Number(folder?.ListItemAllFields?.Id || 0);
+        return {
+          ...item,
+          id: folderId > 0 ? folderId : item.id,
+          folderType: 1,
+          fileRef: itemPath,
+          serverRelativeUrl: item.serverRelativeUrl || itemPath,
+        };
+      }
+
+      const file: any = await sp.web
+        .getFileByServerRelativePath(itemPath)
+        .select("ListItemAllFields/Id")
+        .expand("ListItemAllFields")();
+      const fileId = Number(file?.ListItemAllFields?.Id || 0);
+      return {
+        ...item,
+        id: fileId > 0 ? fileId : item.id,
+        fileRef: itemPath,
+        serverRelativeUrl: item.serverRelativeUrl || itemPath,
+      };
+    } catch (error) {
+      console.warn(
+        `Resolve hyperlink item id failed for "${item.fileName}":`,
+        error,
+      );
+      return item;
+    }
+  };
+
+  const openHyperlinkDialog = async (
+    itemOrItems: ILoanRecord | ILoanRecord[] | null | undefined,
+  ): Promise<void> => {
+    if (!canShowMultiSelect) {
+      toastFunc(
+        "warn",
+        "Not available here",
+        "Hyperlink is available from folder level 2 and deeper.",
+      );
+      return;
+    }
+
+    const requested = (Array.isArray(itemOrItems)
+      ? itemOrItems
+      : itemOrItems
+        ? [itemOrItems]
+        : []
+    ).filter(Boolean) as ILoanRecord[];
+
+    const resolvedRequested = await Promise.all(
+      requested.map((item) => resolveHyperlinkItemId(item)),
+    );
+    const targets = getHyperlinkableItems(resolvedRequested);
+
+    if (!targets.length) {
+      toastFunc(
+        "warn",
+        "No valid items",
+        "Select one or more files or folders to hyperlink.",
+      );
+      return;
+    }
+
+    const sourceLoans = targets.map((item) => ({
+      item,
+      sourceLoan: resolveHyperlinkSourceLoan(item),
+    }));
+    const missingSource = sourceLoans.find((entry) => !entry.sourceLoan);
+    if (missingSource) {
       toastFunc(
         "warn",
         "Parent sponsor not found",
-        "The selected file is not associated with a parent sponsor.",
+        `"${missingSource.item.fileName}" is not associated with a parent sponsor.`,
+      );
+      return;
+    }
+
+    const primarySourceLoan = sourceLoans[0].sourceLoan as ILoanRecord;
+    const sponsorId = Number(
+      primarySourceLoan.sponsor?.id ?? targets[0].sponsor?.id ?? 0,
+    );
+    if (!sponsorId) {
+      toastFunc(
+        "warn",
+        "Parent sponsor not found",
+        "The selected items are not associated with a parent sponsor.",
+      );
+      return;
+    }
+
+    const mixedLoan = sourceLoans.some(
+      (entry) =>
+        !pathsEqual(
+          entry.sourceLoan?.fileRef || "",
+          primarySourceLoan.fileRef || "",
+        ),
+    );
+    if (mixedLoan) {
+      toastFunc(
+        "warn",
+        "Mixed loans",
+        "Select items from the same loan to hyperlink together.",
       );
       return;
     }
@@ -4935,7 +7408,7 @@ const Loan = (props: ILoanProps) => {
       .filter(
         (loan) =>
           Number(loan.sponsor?.id || 0) === sponsorId &&
-          !pathsEqual(loan.fileRef, sourceLoan.fileRef),
+          !pathsEqual(loan.fileRef, primarySourceLoan.fileRef),
       )
       .sort((left, right) =>
         String(left.fileName || left.name || "").localeCompare(
@@ -4945,17 +7418,568 @@ const Loan = (props: ILoanProps) => {
         ),
       );
 
-    setHyperlinkTarget(file);
-    setHyperlinkSourceLoan(sourceLoan);
+    setHyperlinkTargets(targets);
+    setHyperlinkTarget(targets[0]);
+    setHyperlinkSourceLoan(primarySourceLoan);
     setHyperlinkLoanOptions(associatedLoans);
     setSelectedHyperlinkLoans([]);
     setShowHyperlinkDialog(true);
   };
 
-  const saveFileHyperlink = async (): Promise<void> => {
+  // Validate that every parent folder above the selected folder exists on destination.
+  // Example: hyperlink Folder2 under Folder1 → destination must already have Folder1.
+  // Returns the first missing parent folder name, or null when hierarchy is complete.
+  const findMissingDestinationParentFolder = async (
+    selectedFolderPath: string,
+    sourceLoanPath: string,
+    destinationLoanPath: string,
+  ): Promise<string | null> => {
+    const selected = normalizeSharePointPath(selectedFolderPath);
+    const sourceLoan = normalizeSharePointPath(sourceLoanPath);
+    const destinationLoan = normalizeSharePointPath(destinationLoanPath);
+
     if (
-      !hyperlinkTarget?.id ||
-      !hyperlinkTarget.fileRef ||
+      !selected ||
+      !sourceLoan ||
+      !destinationLoan ||
+      !isFolderDescendantOrSelf(sourceLoan, selected)
+    ) {
+      return null;
+    }
+
+    const relative = selected
+      .substring(sourceLoan.length)
+      .replace(/^\/+|\/+$/g, "");
+    const segments = relative.split("/").filter(Boolean);
+    // Selected is directly under loan root — parent is the loan folder itself.
+    if (segments.length < 2) {
+      return null;
+    }
+
+    for (let index = 0; index < segments.length - 1; index += 1) {
+      const ancestorRelative = segments.slice(0, index + 1).join("/");
+      const destinationAncestorPath = `${destinationLoan}/${ancestorRelative}`;
+      try {
+        const destinationFolder: any = await sp.web
+          .getFolderByServerRelativePath(destinationAncestorPath)
+          .select("Exists")();
+        if (destinationFolder?.Exists === false) {
+          return segments[index];
+        }
+      } catch {
+        return segments[index];
+      }
+    }
+
+    return null;
+  };
+
+  // Load nested files and folders under a folder for folder-level hyperlink expansion.
+  const fetchDescendantsUnderFolder = async (
+    folderServerRelativeUrl: string,
+  ): Promise<ILoanRecord[]> => {
+    const list = sp.web.lists.getByTitle(listNames.loan);
+    const rowsByKey = new Map<string, ILoanRecord>();
+    const rootPath = normalizeSharePointPath(folderServerRelativeUrl);
+
+    const addRecord = (record: ILoanRecord): void => {
+      const itemId = Number(record.id);
+      const itemPath = normalizeSharePointPath(record.fileRef || "");
+      if (!itemId || itemId <= 0 || !itemPath) return;
+      if (pathsEqual(itemPath, rootPath)) return;
+      // Only keep items that are truly under the selected folder.
+      if (!isFolderDescendantOrSelf(rootPath, itemPath)) return;
+
+      const key = `${isFolderRecord(record) ? "f" : "i"}:${itemPath.toLowerCase()}`;
+      if (!rowsByKey.has(key)) {
+        rowsByKey.set(key, {
+          ...record,
+          id: itemId,
+          fileRef: itemPath,
+          serverRelativeUrl: record.serverRelativeUrl || itemPath,
+          folderType: isFolderRecord(record) ? 1 : 0,
+        });
+      }
+    };
+
+    const streamFolder = async (
+      folderPath: string,
+      recursive: boolean,
+    ): Promise<void> => {
+      let pagingToken: string | undefined;
+      do {
+        const request: Record<string, unknown> = {
+          ViewXml: `
+            <View Scope="${recursive ? "RecursiveAll" : "DefaultValue"}">
+              <Query>
+                <OrderBy>
+                  <FieldRef Name="FSObjType" Ascending="FALSE" />
+                  <FieldRef Name="FileLeafRef" Ascending="TRUE" />
+                </OrderBy>
+              </Query>
+              <ViewFields>${VIEW_FIELDS_XML}</ViewFields>
+              <RowLimit Paged="TRUE">500</RowLimit>
+            </View>
+          `,
+          FolderServerRelativeUrl: folderPath,
+        };
+        if (pagingToken) {
+          request.Paging = pagingToken;
+        }
+
+        const response: any = await list.renderListDataAsStream(request);
+        (response.Row || []).forEach((row: any) => {
+          addRecord(mapRowToLoanRecord(row));
+        });
+        pagingToken = response.NextHref
+          ? String(response.NextHref).replace(/^\?/, "")
+          : undefined;
+      } while (pagingToken);
+    };
+
+    // 1) Recursive stream under the selected folder (files + folders).
+    try {
+      await streamFolder(rootPath, true);
+    } catch (recursiveError) {
+      console.warn(
+        `Recursive descendant load failed for ${rootPath}:`,
+        recursiveError,
+      );
+    }
+
+    // 2) Level-by-level walk (more reliable for nested second-level folders).
+    const walkFolder = async (folderPath: string): Promise<void> => {
+      const childFolders: ILoanRecord[] = [];
+      try {
+        await streamFolder(folderPath, false);
+      } catch (levelError) {
+        console.warn(`Level load failed for ${folderPath}:`, levelError);
+      }
+
+      // Capture folders found at this level for deeper walks.
+      Array.from(rowsByKey.values()).forEach((record) => {
+        if (!isFolderRecord(record)) return;
+        const parentPath = getParentFolderPath(record.fileRef);
+        if (pathsEqual(parentPath, folderPath)) {
+          childFolders.push(record);
+        }
+      });
+
+      // 3) PnP files API fallback to guarantee nested files are collected.
+      try {
+        const files: any[] = await sp.web
+          .getFolderByServerRelativePath(folderPath)
+          .files.select("Name", "ServerRelativeUrl")
+          .top(5000)();
+
+        for (const file of files || []) {
+          const filePath = normalizeSharePointPath(
+            file.ServerRelativeUrl || `${folderPath}/${file.Name}`,
+          );
+          if (!filePath || pathsEqual(filePath, rootPath)) continue;
+          try {
+            const listItem: any = await sp.web
+              .getFileByServerRelativePath(filePath)
+              .getItem("Id");
+            const fileId = Number(listItem?.Id || 0);
+            if (fileId <= 0) continue;
+            addRecord({
+              id: fileId,
+              name: String(file.Name || ""),
+              fileName: String(file.Name || ""),
+              fileRef: filePath,
+              serverRelativeUrl: filePath,
+              folderType: 0,
+              type: "existing",
+              sponsor: { id: null, sponsorTitle: "" },
+              createdby: "",
+              createddate: null,
+              modifieddate: null,
+              assetmanagement: "",
+              servicing: "",
+              legal: "",
+            });
+          } catch (fileItemError) {
+            console.warn(
+              `Resolve nested file item failed for ${filePath}:`,
+              fileItemError,
+            );
+          }
+        }
+      } catch (filesError) {
+        console.warn(`PnP files fallback failed for ${folderPath}:`, filesError);
+      }
+
+      // Also discover subfolders via PnP when stream misses them.
+      try {
+        const folders: any[] = await sp.web
+          .getFolderByServerRelativePath(folderPath)
+          .folders.select("Name", "ServerRelativeUrl")
+          .top(5000)();
+        for (const folder of folders || []) {
+          const name = String(folder.Name || "");
+          if (!name || name === "Forms" || name.startsWith("_")) continue;
+          const childPath = normalizeSharePointPath(
+            folder.ServerRelativeUrl || `${folderPath}/${name}`,
+          );
+          if (!childPath || pathsEqual(childPath, rootPath)) continue;
+          try {
+            const folderItem: any = await sp.web
+              .getFolderByServerRelativePath(childPath)
+              .getItem("Id");
+            const folderId = Number(folderItem?.Id || 0);
+            if (folderId <= 0) continue;
+            const childRecord: ILoanRecord = {
+              id: folderId,
+              name,
+              fileName: name,
+              fileRef: childPath,
+              serverRelativeUrl: childPath,
+              folderType: 1,
+              type: "existing",
+              sponsor: { id: null, sponsorTitle: "" },
+              createdby: "",
+              createddate: null,
+              modifieddate: null,
+              assetmanagement: "",
+              servicing: "",
+              legal: "",
+            };
+            addRecord(childRecord);
+            childFolders.push(childRecord);
+          } catch (folderItemError) {
+            console.warn(
+              `Resolve nested folder item failed for ${childPath}:`,
+              folderItemError,
+            );
+          }
+        }
+      } catch (foldersError) {
+        console.warn(
+          `PnP folders fallback failed for ${folderPath}:`,
+          foldersError,
+        );
+      }
+
+      const visited = new Set<string>();
+      for (const child of childFolders) {
+        const childPath = normalizeSharePointPath(child.fileRef);
+        const key = childPath.toLowerCase();
+        if (!childPath || visited.has(key)) continue;
+        visited.add(key);
+        await walkFolder(childPath);
+      }
+    };
+
+    try {
+      await walkFolder(rootPath);
+    } catch (walkError) {
+      console.warn(
+        `Folder tree walk fallback failed for ${rootPath}:`,
+        walkError,
+      );
+    }
+
+    // Folders first (shallow → deep), then files, so parents map before children.
+    return Array.from(rowsByKey.values()).sort((left, right) => {
+      const leftType = isFolderRecord(left) ? 1 : 0;
+      const rightType = isFolderRecord(right) ? 1 : 0;
+      if (leftType !== rightType) {
+        return rightType - leftType;
+      }
+      return (
+        normalizeSharePointPath(left.fileRef).length -
+        normalizeSharePointPath(right.fileRef).length
+      );
+    });
+  };
+
+  const buildHyperlinkMappingPayload = (
+    target: ILoanRecord,
+    destinationLoan: ILoanRecord,
+    relativeFolderPath: string,
+    sourceItemUrl: string,
+  ): Record<string, unknown> => ({
+    Title: String(target.fileName || "").substring(0, 255),
+    SourceFileItemId: Number(target.id),
+    SourceFileUrl: {
+      Url: sourceItemUrl,
+      Description: String(target.fileName || "").substring(0, 255),
+    },
+    DestinationLoanItemId: Number(destinationLoan.id),
+    RelativeFolderPath: relativeFolderPath || "",
+    IsActive: true,
+  });
+
+  const upsertHyperlinkMapping = async (options: {
+    target: ILoanRecord;
+    destinationLoan: ILoanRecord;
+    sourceLoanPath: string;
+    mappingList: any;
+    // When expanding a folder tree, nested items may live under virtual linked parents.
+    allowMissingDestinationFolder?: boolean;
+    // Folder-expansion nested files should still write LoanFileMapping rows.
+    ignorePhysicalFileConflict?: boolean;
+  }): Promise<
+    | "created"
+    | "restored"
+    | "duplicate"
+    | "missing-folder"
+    | "skipped"
+    | "failed"
+  > => {
+    const {
+      target,
+      destinationLoan,
+      sourceLoanPath,
+      mappingList,
+      allowMissingDestinationFolder = false,
+      ignorePhysicalFileConflict = false,
+    } = options;
+    const isFolder = isFolderRecord(target);
+    const sourceItemPath = normalizeSharePointPath(target.fileRef);
+    const sourceParentPath = getParentFolderPath(sourceItemPath);
+    if (
+      !sourceLoanPath ||
+      !isFolderDescendantOrSelf(sourceLoanPath, sourceParentPath)
+    ) {
+      console.error("Hyperlink path is outside source loan", {
+        sourceLoanPath,
+        sourceParentPath,
+        sourceItemPath,
+      });
+      return "failed";
+    }
+    const relativeFolderPath = sourceParentPath
+      .substring(sourceLoanPath.length)
+      .replace(/^\/+|\/+$/g, "");
+    const sourceItemUrl = toAbsoluteSharePointUrl(
+      target.serverRelativeUrl || sourceItemPath,
+    );
+
+    if (
+      !destinationLoan.id ||
+      !destinationLoan.fileRef ||
+      !target.id ||
+      !sourceItemUrl
+    ) {
+      console.error("Hyperlink mapping missing required ids/url", {
+        destinationLoanId: destinationLoan.id,
+        targetId: target.id,
+        sourceItemUrl,
+      });
+      return "failed";
+    }
+
+    const destinationLoanPath = normalizeSharePointPath(destinationLoan.fileRef);
+    const destinationFolderPath = relativeFolderPath
+      ? `${destinationLoanPath}/${relativeFolderPath}`
+      : destinationLoanPath;
+
+    // File hyperlinks still require the destination parent folder.
+    // Folder hyperlinks always save LoanFileMapping (virtual path is OK).
+    if (!isFolder && !allowMissingDestinationFolder) {
+      let destinationFolderExists = false;
+      try {
+        const destinationFolder: any = await sp.web
+          .getFolderByServerRelativePath(destinationFolderPath)
+          .select("Exists")();
+        destinationFolderExists = destinationFolder?.Exists !== false;
+      } catch (folderError) {
+        console.warn(
+          `Destination folder not found for loan ${destinationLoan.fileName}:`,
+          folderError,
+        );
+      }
+
+      if (!destinationFolderExists) {
+        await logActivity({
+          title: target.fileName,
+          action: "Hyperlink",
+          fromPath: sourceItemPath,
+          toPath: destinationFolderPath,
+          loanNumber: destinationLoan.fileName,
+          result: "Failed",
+        });
+        return "missing-folder";
+      }
+    }
+
+    const destinationItemPath = `${destinationFolderPath}/${target.fileName}`;
+
+    // File hyperlinks only: block when a same-named physical file already exists.
+    // Nested files under a folder hyperlink still write mapping rows.
+    let physicalFileConflict = false;
+    if (!isFolder && !ignorePhysicalFileConflict) {
+      try {
+        const existingFile: any = await sp.web
+          .getFileByServerRelativePath(destinationItemPath)
+          .select("Exists", "Name")();
+        physicalFileConflict =
+          existingFile?.Exists !== false &&
+          !!String(existingFile?.Name || "").trim();
+      } catch {
+        physicalFileConflict = false;
+      }
+    }
+
+    // Keep lookup simple — complex OR filters can fail on some tenants.
+    let existingSourceMapping: Pick<
+      ILoanFileMapping,
+      "Id" | "IsActive" | "SourceFileItemId"
+    > | undefined;
+    let activeTitleDuplicate: Pick<
+      ILoanFileMapping,
+      "Id" | "IsActive" | "SourceFileItemId"
+    > | undefined;
+    try {
+      const bySource: Pick<
+        ILoanFileMapping,
+        "Id" | "IsActive" | "SourceFileItemId"
+      >[] = await mappingList.items
+        .select("Id", "IsActive", "SourceFileItemId")
+        .filter(
+          `DestinationLoanItemId eq ${Number(destinationLoan.id)} and ` +
+            `SourceFileItemId eq ${Number(target.id)}`,
+        )
+        .top(20)();
+      existingSourceMapping = bySource[0];
+
+      const byTitle: Pick<
+        ILoanFileMapping,
+        "Id" | "IsActive" | "SourceFileItemId"
+      >[] = await mappingList.items
+        .select("Id", "IsActive", "SourceFileItemId")
+        .filter(
+          `DestinationLoanItemId eq ${Number(destinationLoan.id)} and ` +
+            `RelativeFolderPath eq '${escapeODataString(
+              relativeFolderPath || "",
+            )}' and ` +
+            `Title eq '${escapeODataString(target.fileName)}' and ` +
+            `IsActive eq 1`,
+        )
+        .top(20)();
+      activeTitleDuplicate = byTitle.find(
+        (mapping) => Number(mapping.SourceFileItemId) !== Number(target.id),
+      );
+    } catch (lookupError) {
+      console.warn(
+        `Lookup existing hyperlink mappings failed for "${target.fileName}" (continuing with create):`,
+        lookupError,
+      );
+    }
+
+    const mappingPayload = buildHyperlinkMappingPayload(
+      target,
+      destinationLoan,
+      relativeFolderPath,
+      sourceItemUrl,
+    );
+
+    // Same source already linked — refresh and treat as success.
+    if (existingSourceMapping?.IsActive) {
+      try {
+        await mappingList.items
+          .getById(existingSourceMapping.Id)
+          .update(mappingPayload);
+      } catch (updateError) {
+        console.warn(
+          `Refresh active hyperlink mapping failed for "${target.fileName}":`,
+          updateError,
+        );
+      }
+      folderCacheRef.current.delete(destinationFolderPath);
+      folderCacheRef.current.delete(destinationItemPath);
+      return "restored";
+    }
+
+    if (physicalFileConflict || activeTitleDuplicate) {
+      await logActivity({
+        title: target.fileName,
+        action: "Hyperlink",
+        fromPath: sourceItemPath,
+        toPath: destinationFolderPath,
+        loanNumber: destinationLoan.fileName,
+        result: "Failed",
+      });
+      return "duplicate";
+    }
+
+    if (existingSourceMapping) {
+      try {
+        await mappingList.items
+          .getById(existingSourceMapping.Id)
+          .update(mappingPayload);
+      } catch (restoreError) {
+        console.error(
+          `Restore hyperlink mapping failed for "${target.fileName}":`,
+          restoreError,
+        );
+        return "failed";
+      }
+      await logActivity({
+        title: target.fileName,
+        action: "Hyperlink",
+        fromPath: sourceItemPath,
+        toPath: destinationFolderPath,
+        loanNumber: destinationLoan.fileName,
+        result: "Success",
+      });
+      folderCacheRef.current.delete(destinationFolderPath);
+      folderCacheRef.current.delete(destinationItemPath);
+      return "restored";
+    }
+
+    try {
+      await mappingList.items.add(mappingPayload);
+    } catch (createError: any) {
+      // Fallback: some lists accept hyperlink fields as "url, description".
+      try {
+        await mappingList.items.add({
+          ...mappingPayload,
+          SourceFileUrl: `${sourceItemUrl}, ${String(target.fileName || "").substring(0, 255)}`,
+        });
+      } catch (fallbackError) {
+        console.error(
+          `Create hyperlink mapping failed for "${target.fileName}" -> ${destinationLoan.fileName}:`,
+          createError,
+          fallbackError,
+        );
+        await logActivity({
+          title: target.fileName,
+          action: "Hyperlink",
+          fromPath: sourceItemPath,
+          toPath: destinationFolderPath,
+          loanNumber: destinationLoan.fileName,
+          result: "Failed",
+        });
+        return "failed";
+      }
+    }
+
+    await logActivity({
+      title: target.fileName,
+      action: "Hyperlink",
+      fromPath: sourceItemPath,
+      toPath: destinationFolderPath,
+      loanNumber: destinationLoan.fileName,
+      result: "Success",
+    });
+    folderCacheRef.current.delete(destinationFolderPath);
+    folderCacheRef.current.delete(destinationItemPath);
+    return "created";
+  };
+
+  const saveFileHyperlink = async (): Promise<void> => {
+    const targets =
+      hyperlinkTargets.length > 0
+        ? hyperlinkTargets
+        : hyperlinkTarget
+          ? [hyperlinkTarget]
+          : [];
+
+    if (
+      !targets.length ||
       !hyperlinkSourceLoan?.fileRef ||
       !selectedHyperlinkLoans.length
     ) {
@@ -4967,173 +7991,233 @@ const Loan = (props: ILoanProps) => {
       return;
     }
 
-    const sourceFilePath = normalizeSharePointPath(hyperlinkTarget.fileRef);
     const sourceLoanPath = normalizeSharePointPath(hyperlinkSourceLoan.fileRef);
-    const sourceParentPath = getParentFolderPath(sourceFilePath);
-    const relativeFolderPath = sourceParentPath
-      .substring(sourceLoanPath.length)
-      .replace(/^\/+|\/+$/g, "");
-    const sourceFileUrl = toAbsoluteSharePointUrl(
-      hyperlinkTarget.serverRelativeUrl || sourceFilePath,
-    );
+    const destinationLoans = [...selectedHyperlinkLoans];
     const mappingList = sp.web.lists.getByTitle(listNames.loanFileMapping);
     const failedLoans: ILoanRecord[] = [];
     const duplicateLoans: ILoanRecord[] = [];
     const missingFolderLoans: ILoanRecord[] = [];
     let createdCount = 0;
     let restoredCount = 0;
+    let linkedItemCount = 0;
+    let lastFailureReason = "";
 
     try {
-      setHyperlinkLoading(true);
+      // Close popup first, then force page loader to paint before long SP writes.
+      flushSync(() => {
+        closeHyperlinkDialog(true);
+        setHyperlinkLoading(true);
+        setLoader(true);
+      });
 
-      for (const destinationLoan of selectedHyperlinkLoans) {
-        if (!destinationLoan.id || !destinationLoan.fileRef) {
-          failedLoans.push(destinationLoan);
-          await logActivity({
-            title: hyperlinkTarget.fileName,
-            action: "Hyperlink",
-            fromPath: sourceFilePath,
-            toPath: "",
-            loanNumber: destinationLoan.fileName || "",
-            result: "Failed",
-          });
+      for (const target of targets) {
+        if (!target?.id || !target.fileRef) {
+          lastFailureReason = `"${target?.fileName || "Item"}" is missing a SharePoint item id or path.`;
           continue;
         }
 
-        try {
-          const destinationLoanPath = normalizeSharePointPath(
-            destinationLoan.fileRef,
-          );
-          const destinationFolderPath = relativeFolderPath
-            ? `${destinationLoanPath}/${relativeFolderPath}`
-            : destinationLoanPath;
-          let destinationFolderExists = false;
+        const isFolder = isFolderRecord(target);
+        const sourceItemPath = normalizeSharePointPath(target.fileRef);
+        let targetLinked = false;
 
+        // Folder hyperlink: selected folder + nested folders/files only.
+        // Parent folders must already exist on destination (validated per loan below).
+        // File hyperlink path stays single-item only.
+        let nestedItems: ILoanRecord[] = [];
+        if (isFolder) {
           try {
-            const destinationFolder: any = await sp.web
-              .getFolderByServerRelativePath(destinationFolderPath)
-              .select("Exists")();
-            destinationFolderExists = destinationFolder?.Exists !== false;
-          } catch (folderError) {
+            nestedItems = (await fetchDescendantsUnderFolder(sourceItemPath)).filter(
+              (item) =>
+                Number(item.id) > 0 &&
+                !!item.fileRef &&
+                !!item.fileName &&
+                !pathsEqual(item.fileRef, sourceItemPath),
+            );
+            if (!nestedItems.length) {
+              console.warn(
+                `No nested files/folders found under "${target.fileName}" (${sourceItemPath}).`,
+              );
+            }
+          } catch (error) {
             console.warn(
-              `Destination folder not found for loan ${destinationLoan.fileName}:`,
-              folderError,
+              `Load items under folder "${target.fileName}" failed:`,
+              error,
             );
           }
+        }
+        const workItems: ILoanRecord[] = isFolder
+          ? [
+              { ...target, folderType: 1 },
+              ...nestedItems.map((item) =>
+                isFolderRecord(item)
+                  ? { ...item, folderType: 1 }
+                  : { ...item, folderType: 0 },
+              ),
+            ]
+          : [target];
 
-          if (!destinationFolderExists) {
-            missingFolderLoans.push(destinationLoan);
+        for (const destinationLoan of destinationLoans) {
+          if (!destinationLoan.id || !destinationLoan.fileRef) {
+            failedLoans.push(destinationLoan);
+            lastFailureReason = `Destination loan "${destinationLoan.fileName || ""}" is missing an id/path.`;
             await logActivity({
-              title: hyperlinkTarget.fileName,
+              title: target.fileName,
               action: "Hyperlink",
-              fromPath: sourceFilePath,
-              toPath: destinationFolderPath,
-              loanNumber: destinationLoan.fileName,
+              fromPath: sourceItemPath,
+              toPath: "",
+              loanNumber: destinationLoan.fileName || "",
               result: "Failed",
             });
             continue;
           }
 
-          // Same as file upload: block if this file name already exists in the folder.
-          const destinationFilePath = `${destinationFolderPath}/${hyperlinkTarget.fileName}`;
-          let physicalFileExists = false;
-          try {
-            const existingFile: any = await sp.web
-              .getFileByServerRelativePath(destinationFilePath)
-              .select("Exists", "Name")();
-            physicalFileExists =
-              existingFile?.Exists !== false &&
-              !!String(existingFile?.Name || "").trim();
-          } catch {
-            physicalFileExists = false;
+          // Folder hyperlink: require full parent hierarchy on destination first.
+          if (isFolder) {
+            const missingParentName = await findMissingDestinationParentFolder(
+              sourceItemPath,
+              sourceLoanPath,
+              destinationLoan.fileRef,
+            );
+            if (missingParentName) {
+              missingFolderLoans.push(destinationLoan);
+              lastFailureReason = `Parent folder is missing. Please create ${missingParentName} in the destination before saving the files.`;
+              await logActivity({
+                title: target.fileName,
+                action: "Hyperlink",
+                fromPath: sourceItemPath,
+                toPath: normalizeSharePointPath(destinationLoan.fileRef),
+                loanNumber: destinationLoan.fileName,
+                result: "Failed",
+              });
+              continue;
+            }
           }
 
-          const existingMappings: Pick<
-            ILoanFileMapping,
-            "Id" | "IsActive" | "SourceFileItemId"
-          >[] = await mappingList.items
-            .select("Id", "IsActive", "SourceFileItemId")
-            .filter(
-              `DestinationLoanItemId eq ${destinationLoan.id} and ` +
-                `RelativeFolderPath eq '${escapeODataString(relativeFolderPath)}' and ` +
-                `(SourceFileItemId eq ${hyperlinkTarget.id} or ` +
-                `Title eq '${escapeODataString(hyperlinkTarget.fileName)}')`,
-            )
-            .top(5000)();
-          const activeDuplicate = existingMappings.find(
-            (mapping) => mapping.IsActive,
-          );
-          const existingSourceMapping = existingMappings.find(
-            (mapping) =>
-              Number(mapping.SourceFileItemId) === Number(hyperlinkTarget.id),
-          );
+          try {
+            let itemLinkedInLoan = false;
+            let sawMissingFolder = false;
+            let sawDuplicate = false;
+            let sawFailed = false;
+            let nestedLinkedCount = 0;
+            let nestedFailedCount = 0;
 
-          if (physicalFileExists || activeDuplicate) {
-            duplicateLoans.push(destinationLoan);
+            for (const workItem of workItems) {
+              const isNestedUnderSelectedFolder =
+                isFolder &&
+                !pathsEqual(workItem.fileRef || "", sourceItemPath);
+              const result = await upsertHyperlinkMapping({
+                target: workItem,
+                destinationLoan,
+                sourceLoanPath,
+                mappingList,
+                // After parent hierarchy is validated, nested content under the
+                // selected folder may use a virtual selected-folder path.
+                allowMissingDestinationFolder: isNestedUnderSelectedFolder,
+                // Nested files inside the selected folder must still be written.
+                ignorePhysicalFileConflict: isNestedUnderSelectedFolder,
+              });
+
+              if (result === "created") {
+                createdCount += 1;
+                itemLinkedInLoan = true;
+                if (isNestedUnderSelectedFolder) nestedLinkedCount += 1;
+              } else if (result === "restored") {
+                restoredCount += 1;
+                itemLinkedInLoan = true;
+                if (isNestedUnderSelectedFolder) nestedLinkedCount += 1;
+              } else if (result === "skipped") {
+                itemLinkedInLoan = true;
+              } else if (result === "duplicate") {
+                if (isNestedUnderSelectedFolder) {
+                  nestedFailedCount += 1;
+                  lastFailureReason = `Nested item "${workItem.fileName}" was not saved (duplicate) in loan ${destinationLoan.fileName}.`;
+                } else {
+                  sawDuplicate = true;
+                  lastFailureReason = `"${workItem.fileName}" already exists in loan ${destinationLoan.fileName}.`;
+                }
+              } else if (result === "missing-folder") {
+                if (isNestedUnderSelectedFolder) {
+                  nestedFailedCount += 1;
+                  lastFailureReason = `Nested item "${workItem.fileName}" parent path missing in loan ${destinationLoan.fileName}.`;
+                } else {
+                  sawMissingFolder = true;
+                  lastFailureReason = `Matching folder path was not found in loan ${destinationLoan.fileName}.`;
+                }
+              } else {
+                if (isNestedUnderSelectedFolder) {
+                  nestedFailedCount += 1;
+                  lastFailureReason = `Could not write LoanFileMapping for nested "${workItem.fileName}".`;
+                } else {
+                  sawFailed = true;
+                  lastFailureReason = `Could not write LoanFileMapping for "${workItem.fileName}".`;
+                }
+              }
+            }
+
+            if (isFolder && nestedItems.length && nestedLinkedCount === 0) {
+              lastFailureReason =
+                lastFailureReason ||
+                `Folder "${target.fileName}" was linked, but nested files were not saved to LoanFileMapping.`;
+            }
+            if (nestedFailedCount > 0 && nestedLinkedCount === 0) {
+              sawFailed = true;
+            }
+
+            // Refresh destination listings for ancestors + selected + nested paths.
+            const destinationLoanPath = normalizeSharePointPath(
+              destinationLoan.fileRef,
+            );
+            workItems.forEach((workItem) => {
+              const workPath = normalizeSharePointPath(workItem.fileRef || "");
+              if (
+                !workPath ||
+                !isFolderDescendantOrSelf(sourceLoanPath, workPath)
+              ) {
+                return;
+              }
+              const workRelativeParent = getParentFolderPath(workPath)
+                .substring(sourceLoanPath.length)
+                .replace(/^\/+|\/+$/g, "");
+              const workDestParent = workRelativeParent
+                ? `${destinationLoanPath}/${workRelativeParent}`
+                : destinationLoanPath;
+              const workDestItem = buildDestinationItemPath(
+                workDestParent,
+                workItem.fileName,
+              );
+              folderCacheRef.current.delete(workDestParent);
+              folderCacheRef.current.delete(workDestItem);
+            });
+            folderCacheRef.current.delete(destinationLoanPath);
+
+            if (itemLinkedInLoan || nestedLinkedCount > 0) {
+              targetLinked = true;
+            } else if (sawMissingFolder) {
+              missingFolderLoans.push(destinationLoan);
+            } else if (sawDuplicate) {
+              duplicateLoans.push(destinationLoan);
+            } else if (sawFailed) {
+              failedLoans.push(destinationLoan);
+            }
+          } catch (error) {
+            console.error(
+              `Create hyperlink failed for loan ${destinationLoan.fileName}:`,
+              error,
+            );
+            failedLoans.push(destinationLoan);
             await logActivity({
-              title: hyperlinkTarget.fileName,
+              title: target.fileName,
               action: "Hyperlink",
-              fromPath: sourceFilePath,
-              toPath: destinationFolderPath,
+              fromPath: sourceItemPath,
+              toPath: normalizeSharePointPath(destinationLoan.fileRef),
               loanNumber: destinationLoan.fileName,
               result: "Failed",
             });
-          } else if (existingSourceMapping) {
-            await mappingList.items.getById(existingSourceMapping.Id).update({
-              Title: hyperlinkTarget.fileName,
-              SourceFileUrl: {
-                Url: sourceFileUrl,
-                Description: hyperlinkTarget.fileName,
-              },
-              IsActive: true,
-            });
-            restoredCount += 1;
-            await logActivity({
-              title: hyperlinkTarget.fileName,
-              action: "Hyperlink",
-              fromPath: sourceFilePath,
-              toPath: destinationFolderPath,
-              loanNumber: destinationLoan.fileName,
-              result: "Success",
-            });
-          } else {
-            await mappingList.items.add({
-              Title: hyperlinkTarget.fileName,
-              SourceFileItemId: hyperlinkTarget.id,
-              SourceFileUrl: {
-                Url: sourceFileUrl,
-                Description: hyperlinkTarget.fileName,
-              },
-              DestinationLoanItemId: destinationLoan.id,
-              RelativeFolderPath: relativeFolderPath,
-              IsActive: true,
-            });
-            createdCount += 1;
-            await logActivity({
-              title: hyperlinkTarget.fileName,
-              action: "Hyperlink",
-              fromPath: sourceFilePath,
-              toPath: destinationFolderPath,
-              loanNumber: destinationLoan.fileName,
-              result: "Success",
-            });
           }
+        }
 
-          folderCacheRef.current.delete(destinationFolderPath);
-        } catch (error) {
-          console.error(
-            `Create file hyperlink failed for loan ${destinationLoan.fileName}:`,
-            error,
-          );
-          failedLoans.push(destinationLoan);
-          await logActivity({
-            title: hyperlinkTarget.fileName,
-            action: "Hyperlink",
-            fromPath: sourceFilePath,
-            toPath: normalizeSharePointPath(destinationLoan.fileRef),
-            loanNumber: destinationLoan.fileName,
-            result: "Failed",
-          });
+        if (targetLinked) {
+          linkedItemCount += 1;
         }
       }
 
@@ -5142,75 +8226,130 @@ const Loan = (props: ILoanProps) => {
         toastFunc(
           "success",
           "Hyperlinks saved",
-          `${hyperlinkTarget.fileName} was linked to ${updatedCount} ${
-            updatedCount === 1 ? "loan" : "loans"
-          }.`,
+          targets.length === 1
+            ? `${targets[0].fileName} was linked (${updatedCount} ${
+                updatedCount === 1 ? "LoanFileMapping row" : "LoanFileMapping rows"
+              }).`
+            : `${linkedItemCount} of ${targets.length} items were linked (${updatedCount} LoanFileMapping rows).`,
+        );
+      } else if (
+        linkedItemCount > 0 &&
+        !duplicateLoans.length &&
+        !missingFolderLoans.length &&
+        !failedLoans.length
+      ) {
+        toastFunc(
+          "success",
+          "Hyperlinks saved",
+          targets.length === 1
+            ? `${targets[0].fileName} is ready on the selected loans.`
+            : `${linkedItemCount} items are ready on the selected loans.`,
         );
       }
 
       if (duplicateLoans.length) {
-        const duplicateLoanNumbers = duplicateLoans
+        const uniqueDuplicates = Array.from(
+          new Map(
+            duplicateLoans.map((loan) => [String(loan.id || loan.fileRef), loan]),
+          ).values(),
+        );
+        const duplicateLoanNumbers = uniqueDuplicates
           .map((loan) => loan.fileName)
           .join(", ");
         toastFunc(
           "error",
-          "File already uploaded",
-          duplicateLoans.length === 1
-            ? `"${hyperlinkTarget.fileName}" is already uploaded to this folder in loan ${duplicateLoans[0].fileName}.`
-            : `"${hyperlinkTarget.fileName}" is already uploaded to this folder in loans: ${duplicateLoanNumbers}.`,
+          "Item already exists",
+          uniqueDuplicates.length === 1
+            ? `An item with the same name already exists in loan ${uniqueDuplicates[0].fileName}.`
+            : `An item with the same name already exists in loans: ${duplicateLoanNumbers}.`,
         );
       }
 
       if (missingFolderLoans.length) {
-        const missingLoanNumbers = missingFolderLoans
+        const uniqueMissing = Array.from(
+          new Map(
+            missingFolderLoans.map((loan) => [
+              String(loan.id || loan.fileRef),
+              loan,
+            ]),
+          ).values(),
+        );
+        const missingLoanNumbers = uniqueMissing
           .map((loan) => loan.fileName)
           .join(", ");
+        const isParentHierarchyError = /Parent folder is missing/i.test(
+          lastFailureReason,
+        );
         toastFunc(
           "error",
-          "Destination folder not found",
-          `The "${relativeFolderPath || "loan root"}" folder does not exist in ${
-            missingFolderLoans.length === 1 ? "loan" : "loans"
-          }: ${missingLoanNumbers}.`,
+          isParentHierarchyError
+            ? "Parent folder missing"
+            : "Destination folder not found",
+          isParentHierarchyError
+            ? lastFailureReason
+            : `The matching folder does not exist in ${
+                uniqueMissing.length === 1 ? "loan" : "loans"
+              }: ${missingLoanNumbers}.`,
         );
       }
 
-      if (failedLoans.length) {
-        setSelectedHyperlinkLoans([
-          ...missingFolderLoans,
-          ...duplicateLoans,
-          ...failedLoans,
-        ]);
+      const uniqueFailed = Array.from(
+        new Map(
+          failedLoans.map((loan) => [String(loan.id || loan.fileRef), loan]),
+        ).values(),
+      );
+      const uniqueMissing = Array.from(
+        new Map(
+          missingFolderLoans.map((loan) => [
+            String(loan.id || loan.fileRef),
+            loan,
+          ]),
+        ).values(),
+      );
+      const uniqueDuplicates = Array.from(
+        new Map(
+          duplicateLoans.map((loan) => [String(loan.id || loan.fileRef), loan]),
+        ).values(),
+      );
+
+      if (uniqueFailed.length) {
         toastFunc(
           "error",
           "Some hyperlinks failed",
-          `${failedLoans.length} ${
-            failedLoans.length === 1 ? "loan could" : "loans could"
-          } not be updated. Please try again.`,
+          lastFailureReason ||
+            `${uniqueFailed.length} ${
+              uniqueFailed.length === 1 ? "loan could" : "loans could"
+            } not be updated. Check LoanFileMapping permissions/fields.`,
         );
-      } else if (missingFolderLoans.length || duplicateLoans.length) {
-        setSelectedHyperlinkLoans([
-          ...missingFolderLoans,
-          ...duplicateLoans,
-        ]);
-      } else {
-        closeHyperlinkDialog(true);
+      } else if (updatedCount > 0 || linkedItemCount > 0) {
+        clearTableSelection();
+      } else if (!uniqueMissing.length && !uniqueDuplicates.length) {
+        toastFunc(
+          "error",
+          "Hyperlink not saved",
+          lastFailureReason ||
+            "No LoanFileMapping row was created. Please try again.",
+        );
       }
     } catch (error) {
-      console.error("Create file hyperlink failed:", error);
+      console.error("Create hyperlink failed:", error);
       await logActivity({
-        title: hyperlinkTarget.fileName,
+        title: targets[0]?.fileName || "Hyperlink",
         action: "Hyperlink",
-        fromPath: sourceFilePath,
+        fromPath: targets[0]?.fileRef || "",
         toPath: "",
         result: "Failed",
       });
       toastFunc(
         "error",
         "Hyperlink failed",
-        "The file could not be linked. Please try again.",
+        error instanceof Error
+          ? error.message
+          : "The selected items could not be linked. Please try again.",
       );
     } finally {
       setHyperlinkLoading(false);
+      setLoader(false);
     }
   };
 
@@ -5242,19 +8381,20 @@ const Loan = (props: ILoanProps) => {
     ServerRelativeUrl: normalizeSharePointPath(folder.ServerRelativeUrl),
   });
 
-  const loadDestinationFolderTree = async (
-    libraryRoot: IFolderDestination,
-    target: ILoanRecord | null,
-  ): Promise<TreeNode[]> => {
-    const rootPath = normalizeSharePointPath(libraryRoot.ServerRelativeUrl);
+  // Load only immediate child folders for one parent (avoids list view threshold).
+  const loadImmediateChildFolders = async (
+    parentPath: string,
+    target: ILoanRecord | ILoanRecord[] | null,
+  ): Promise<IFolderDestination[]> => {
+    const list = sp.web.lists.getByTitle(listNames.loan);
+    const normalizedParent = normalizeSharePointPath(parentPath);
     const folderRows: any[] = [];
     let pagingToken: string | undefined;
-    const list = sp.web.lists.getByTitle(listNames.loan);
 
     do {
       const response: any = await list.renderListDataAsStream({
         ViewXml: `
-          <View Scope="RecursiveAll">
+          <View Scope="DefaultValue">
             <Query>
               <Where>
                 <Eq>
@@ -5263,17 +8403,17 @@ const Loan = (props: ILoanProps) => {
                 </Eq>
               </Where>
               <OrderBy>
-                <FieldRef Name="FileRef" Ascending="TRUE" />
+                <FieldRef Name="FileLeafRef" Ascending="TRUE" />
               </OrderBy>
             </Query>
             <ViewFields>
               <FieldRef Name="FileRef" />
               <FieldRef Name="FileLeafRef" />
             </ViewFields>
-            <RowLimit Paged="TRUE">2000</RowLimit>
+            <RowLimit Paged="TRUE">500</RowLimit>
           </View>
         `,
-        FolderServerRelativeUrl: rootPath,
+        FolderServerRelativeUrl: normalizedParent,
         Paging: pagingToken,
       });
 
@@ -5283,19 +8423,11 @@ const Loan = (props: ILoanProps) => {
         : undefined;
     } while (pagingToken);
 
-    const rootNode: TreeNode = {
-      key: rootPath,
-      label: libraryRoot.Name || listNames.loan,
-      data: libraryRoot,
-      children: [],
-      leaf: true,
-    };
-    const nodeByPath = new Map<string, TreeNode>([
-      [rootPath.toLowerCase(), rootNode],
-    ]);
-    const isFolderTarget = target?.folderType === 1 && !!target.fileRef;
+    const blockedFolderPaths = (Array.isArray(target) ? target : target ? [target] : [])
+      .filter((item) => item.folderType === 1 && !!item.fileRef)
+      .map((item) => normalizeSharePointPath(item.fileRef));
 
-    const destinations = folderRows
+    return folderRows
       .map((row: any) =>
         toFolderDestination({
           Name: String(row.FileLeafRef || ""),
@@ -5311,67 +8443,116 @@ const Loan = (props: ILoanProps) => {
       )
       .filter(
         (folder) =>
-          !isFolderTarget ||
-          !isFolderDescendantOrSelf(
-            target!.fileRef,
-            folder.ServerRelativeUrl,
+          !blockedFolderPaths.some((blockedPath) =>
+            isFolderDescendantOrSelf(blockedPath, folder.ServerRelativeUrl),
           ),
       )
-      .sort(
-        (left, right) =>
-          left.ServerRelativeUrl.split("/").length -
-            right.ServerRelativeUrl.split("/").length ||
-          left.Name.localeCompare(right.Name, undefined, {
-            sensitivity: "base",
-          }),
+      .sort((left, right) =>
+        left.Name.localeCompare(right.Name, undefined, {
+          sensitivity: "base",
+        }),
       );
+  };
 
-    for (const destination of destinations) {
-      const destinationPath = normalizeSharePointPath(
-        destination.ServerRelativeUrl,
-      );
-      if (
-        !destinationPath ||
-        pathsEqual(destinationPath, rootPath) ||
-        nodeByPath.has(destinationPath.toLowerCase())
-      ) {
-        continue;
+  const buildLazyFolderNode = (
+    destination: IFolderDestination,
+    canHaveChildren = true,
+  ): TreeNode => ({
+    key: destination.ServerRelativeUrl,
+    label: destination.Name,
+    data: destination,
+    children: canHaveChildren ? [] : undefined,
+    leaf: !canHaveChildren,
+  });
+
+  const updateFolderTreeNode = (
+    nodes: TreeNode[],
+    key: string,
+    updater: (node: TreeNode) => TreeNode,
+  ): TreeNode[] =>
+    nodes.map((node) => {
+      if (pathsEqual(String(node.key), key)) {
+        return updater(node);
       }
 
-      const node: TreeNode = {
-        key: destinationPath,
-        label: destination.Name,
-        data: destination,
-        children: [],
-        leaf: true,
-      };
-      const parentPath = getParentFolderPath(destinationPath).toLowerCase();
-      const parentNode = nodeByPath.get(parentPath);
-      if (!parentNode) continue;
-
-      parentNode.children = parentNode.children || [];
-      parentNode.children.push(node);
-      parentNode.leaf = false;
-      nodeByPath.set(destinationPath.toLowerCase(), node);
-    }
-
-    for (const node of Array.from(nodeByPath.values())) {
       if (node.children?.length) {
-        node.children.sort((left, right) =>
-          String(left.label || "").localeCompare(
-            String(right.label || ""),
-            undefined,
-            { sensitivity: "base" },
-          ),
-        );
-        node.leaf = false;
-      } else {
-        node.children = undefined;
-        node.leaf = true;
+        return {
+          ...node,
+          children: updateFolderTreeNode(node.children, key, updater),
+        };
       }
+
+      return node;
+    });
+
+  // Initial tree: library root + its immediate loan folders only.
+  const loadDestinationFolderTree = async (
+    libraryRoot: IFolderDestination,
+    target: ILoanRecord | ILoanRecord[] | null,
+  ): Promise<TreeNode[]> => {
+    const rootPath = normalizeSharePointPath(libraryRoot.ServerRelativeUrl);
+    const childFolders = await loadImmediateChildFolders(rootPath, target);
+    const childNodes = childFolders.map((folder) =>
+      buildLazyFolderNode(folder, true),
+    );
+
+    copyMoveLoadedPathsRef.current = new Set([rootPath.toLowerCase()]);
+
+    return [
+      {
+        key: rootPath,
+        label: libraryRoot.Name || listNames.loan,
+        data: libraryRoot,
+        children: childNodes,
+        leaf: childNodes.length === 0,
+      },
+    ];
+  };
+
+  const ensureCopyMoveNodeChildren = async (
+    folderPath: string,
+  ): Promise<void> => {
+    const normalizedPath = normalizeSharePointPath(folderPath);
+    const pathKey = normalizedPath.toLowerCase();
+
+    if (
+      !normalizedPath ||
+      copyMoveLoadedPathsRef.current.has(pathKey) ||
+      copyMoveLoadingPathsRef.current.has(pathKey)
+    ) {
+      return;
     }
 
-    return [rootNode];
+    copyMoveLoadingPathsRef.current.add(pathKey);
+
+    try {
+      const childFolders = await loadImmediateChildFolders(
+        normalizedPath,
+        copyMoveTargetsRef.current,
+      );
+      const childNodes = childFolders.map((folder) =>
+        buildLazyFolderNode(folder, true),
+      );
+
+      copyMoveLoadedPathsRef.current.add(pathKey);
+
+      setFolderTree((previousTree) =>
+        updateFolderTreeNode(previousTree, normalizedPath, (node) => ({
+          ...node,
+          children: childNodes.length ? childNodes : undefined,
+          leaf: childNodes.length === 0,
+        })),
+      );
+    } catch (error) {
+      console.error("ensureCopyMoveNodeChildren error:", error);
+      toastFunc(
+        "error",
+        "Error",
+        "Failed to load folders in this location. Try again.",
+      );
+    } finally {
+      copyMoveLoadingPathsRef.current.delete(pathKey);
+    }
   };
 
   const getDestinationFromKey = (
@@ -5392,7 +8573,7 @@ const Loan = (props: ILoanProps) => {
     return null;
   };
 
-  // Library root = level 0; levels 1 and 2 are navigation-only.
+  // Library root = level 0; loan number = level 1; loan subfolders = level 2+.
   const getCopyMoveFolderLevel = (folderPath: string): number => {
     const libraryRootPath = normalizeSharePointPath(
       copyMoveLibraryRootRef.current?.ServerRelativeUrl || "",
@@ -5412,8 +8593,9 @@ const Loan = (props: ILoanProps) => {
       .filter(Boolean).length;
   };
 
+  // Allow loan subfolders (Asset Management / Legal / Servicing = level 2+) as destinations.
   const isSelectableCopyMoveDestination = (folderPath: string): boolean =>
-    getCopyMoveFolderLevel(folderPath) >= 3;
+    getCopyMoveFolderLevel(folderPath) >= 2;
 
   const isInvalidMoveDestination = (
     target: ILoanRecord,
@@ -5425,7 +8607,7 @@ const Loan = (props: ILoanProps) => {
     const isFile = target.folderType !== 1;
 
     if (!isSelectableCopyMoveDestination(destination)) {
-      return "First-level and second-level folders cannot be selected.";
+      return "Loan root folders cannot be selected. Choose a loan subfolder or deeper.";
     }
 
     if (destination === parentPath) {
@@ -5459,7 +8641,7 @@ const Loan = (props: ILoanProps) => {
     );
 
     if (!isSelectableCopyMoveDestination(destination)) {
-      return "First-level and second-level folders cannot be selected.";
+      return "Loan root folders cannot be selected. Choose a loan subfolder or deeper.";
     }
 
     if (pathsEqual(sourcePath, destinationItemPath)) {
@@ -5494,11 +8676,20 @@ const Loan = (props: ILoanProps) => {
     );
     const nodePath = normalizeSharePointPath(String(node.key));
     const isSelectable = isSelectableCopyMoveDestination(nodePath);
-    const isExpandable = !!node.children?.length;
+    const isExpandable = node.leaf === false;
     const isSelected =
       isSelectable &&
       !!selectedDestination &&
       pathsEqual(selectedDestination.ServerRelativeUrl, String(node.key));
+
+    const expandNode = (): void => {
+      if (!isExpandable) return;
+      setCopyMoveExpandedKeys((previousKeys) => ({
+        ...previousKeys,
+        [nodePath]: true,
+      }));
+      void ensureCopyMoveNodeChildren(nodePath);
+    };
 
     return (
       <span
@@ -5515,14 +8706,7 @@ const Loan = (props: ILoanProps) => {
         onClick={(event) => {
           event.preventDefault();
           event.stopPropagation();
-
-          if (isExpandable) {
-            setCopyMoveExpandedKeys((previousKeys) => ({
-              ...previousKeys,
-              [nodePath]: true,
-            }));
-          }
-
+          expandNode();
           if (isSelectable) {
             onCopyMoveDestinationSelect(nodePath);
           }
@@ -5531,12 +8715,7 @@ const Loan = (props: ILoanProps) => {
           if (event.key === "Enter" || event.key === " ") {
             event.preventDefault();
             event.stopPropagation();
-            if (isExpandable) {
-              setCopyMoveExpandedKeys((previousKeys) => ({
-                ...previousKeys,
-                [nodePath]: true,
-              }));
-            }
+            expandNode();
             if (isSelectable) {
               onCopyMoveDestinationSelect(nodePath);
             }
@@ -5554,13 +8733,23 @@ const Loan = (props: ILoanProps) => {
   };
 
   const openCopyMoveDialog = async (
-    rowData: ILoanRecord,
+    rowData: ILoanRecord | ILoanRecord[],
     operation: "copy" | "move",
   ): Promise<void> => {
-    copyMoveTargetRef.current = rowData;
+    const targets = getBulkActionItems(
+      Array.isArray(rowData) ? rowData : [rowData],
+    );
+    if (!targets.length) {
+      toastFunc("warn", "Warning", "No valid files or folders selected");
+      return;
+    }
+
+    copyMoveTargetsRef.current = targets;
     copyMoveOperationRef.current = operation;
+    copyMoveLoadedPathsRef.current = new Set();
+    copyMoveLoadingPathsRef.current = new Set();
     setCopyMoveOperation(operation);
-    setCopyMoveTarget(rowData);
+    setCopyMoveTargets(targets);
     setSelectedDestination(null);
     setFolderTree([]);
     setCopyMoveExpandedKeys({});
@@ -5581,7 +8770,7 @@ const Loan = (props: ILoanProps) => {
       };
       copyMoveLibraryRootRef.current = libraryRoot;
 
-      const tree = await loadDestinationFolderTree(libraryRoot, rowData);
+      const tree = await loadDestinationFolderTree(libraryRoot, targets);
 
       setFolderTree(tree);
       setCopyMoveExpandedKeys({
@@ -5596,7 +8785,7 @@ const Loan = (props: ILoanProps) => {
   };
 
   const onCopyMoveDestinationSelect = (value: string): void => {
-    const target = copyMoveTargetRef.current;
+    const targets = copyMoveTargetsRef.current;
     const operation = copyMoveOperationRef.current;
     const libraryRootPath =
       copyMoveLibraryRootRef.current?.ServerRelativeUrl || "";
@@ -5612,13 +8801,15 @@ const Loan = (props: ILoanProps) => {
     }
 
     if (
-      target?.folderType === 1 &&
-      pathsEqual(value, target.fileRef)
+      targets.some(
+        (target) =>
+          target.folderType === 1 && pathsEqual(value, target.fileRef),
+      )
     ) {
       toastFunc(
         "warn",
         "Warning",
-        "The selected item is the source folder. Please choose a different destination.",
+        "One of the selected items is the source folder. Please choose a different destination.",
       );
       return;
     }
@@ -5636,14 +8827,22 @@ const Loan = (props: ILoanProps) => {
       return;
     }
 
-    const validationMessage =
-      operation === "move"
-        ? isInvalidMoveDestination(target!, destination.ServerRelativeUrl)
-        : isInvalidCopyDestination(target!, destination.ServerRelativeUrl);
+    for (const target of targets) {
+      const validationMessage =
+        operation === "move"
+          ? isInvalidMoveDestination(target, destination.ServerRelativeUrl)
+          : isInvalidCopyDestination(target, destination.ServerRelativeUrl);
 
-    if (validationMessage) {
-      toastFunc("warn", "Warning", validationMessage);
-      return;
+      if (validationMessage) {
+        toastFunc(
+          "warn",
+          "Warning",
+          targets.length > 1
+            ? `"${target.fileName}": ${validationMessage}`
+            : validationMessage,
+        );
+        return;
+      }
     }
 
     setSelectedDestination(destination);
@@ -5661,10 +8860,11 @@ const Loan = (props: ILoanProps) => {
       return;
     }
 
-    const hasChildren = !!event.node.children?.length;
+    const isExpandable = event.node.leaf === false;
 
-    if (hasChildren) {
+    if (isExpandable) {
       setCopyMoveExpandedKeys((prev) => ({ ...prev, [key]: true }));
+      void ensureCopyMoveNodeChildren(key);
     }
 
     if (!isLibraryRoot && isSelectableCopyMoveDestination(key)) {
@@ -5672,15 +8872,30 @@ const Loan = (props: ILoanProps) => {
     }
   };
 
+  const handleCopyMoveTreeToggle = (event: {
+    value: Record<string, boolean>;
+  }): void => {
+    const nextKeys = event.value;
+    setCopyMoveExpandedKeys(nextKeys);
+
+    Object.keys(nextKeys).forEach((key) => {
+      if (nextKeys[key]) {
+        void ensureCopyMoveNodeChildren(key);
+      }
+    });
+  };
+
   const closeCopyMoveDialog = (): void => {
     setShowCopyMoveDialog(false);
-    setCopyMoveTarget(null);
-    copyMoveTargetRef.current = null;
+    setCopyMoveTargets([]);
+    copyMoveTargetsRef.current = [];
     setSelectedDestination(null);
     setFolderTree([]);
     setCopyMoveExpandedKeys({});
     setCopyMoveTreeLoading(false);
     copyMoveLibraryRootRef.current = null;
+    copyMoveLoadedPathsRef.current = new Set();
+    copyMoveLoadingPathsRef.current = new Set();
   };
 
   const invalidateFolderCaches = (
@@ -5777,100 +8992,149 @@ const Loan = (props: ILoanProps) => {
   };
 
   const executeCopyMove = async (): Promise<void> => {
-    if (!selectedDestination || !copyMoveTarget) {
+    const targets = getBulkActionItems(
+      copyMoveTargets.length ? copyMoveTargets : copyMoveTargetsRef.current,
+    );
+    if (!selectedDestination || !targets.length) {
       toastFunc("warn", "Warning", "Please select a destination folder");
       return;
     }
 
-    const sourcePath = copyMoveTarget.fileRef;
-    const fileName = copyMoveTarget.fileName;
-    const isFile = copyMoveTarget.folderType !== 1;
-    const parentPath = getParentFolderPath(sourcePath);
     const destinationFolderPath = normalizeSharePointPath(
       selectedDestination.ServerRelativeUrl,
     );
-    const destinationItemPath = buildDestinationItemPath(
-      destinationFolderPath,
-      fileName,
-    );
 
-    const validationMessage =
-      copyMoveOperation === "move"
-        ? isInvalidMoveDestination(copyMoveTarget, destinationFolderPath)
-        : isInvalidCopyDestination(copyMoveTarget, destinationFolderPath);
-
-    if (validationMessage) {
-      toastFunc("warn", "Warning", validationMessage);
-      return;
+    for (const target of targets) {
+      const validationMessage =
+        copyMoveOperation === "move"
+          ? isInvalidMoveDestination(target, destinationFolderPath)
+          : isInvalidCopyDestination(target, destinationFolderPath);
+      if (validationMessage) {
+        toastFunc(
+          "warn",
+          "Warning",
+          targets.length > 1
+            ? `"${target.fileName}": ${validationMessage}`
+            : validationMessage,
+        );
+        return;
+      }
     }
 
-    try {
-      setLoader(true);
+    const operation = copyMoveOperation;
 
-      if (copyMoveOperation === "copy") {
-        if (isFile) {
-          await sp.web
-            .getFileByServerRelativePath(sourcePath)
-            .copyByPath(destinationItemPath, true);
-        } else {
-          await sp.web
-            .getFolderByServerRelativePath(sourcePath)
-            .copyByPath(destinationItemPath);
+    try {
+      closeCopyMoveDialog();
+      setLoader(true);
+      let successCount = 0;
+      const failedNames: string[] = [];
+
+      for (const target of targets) {
+        const sourcePath = target.fileRef;
+        const fileName = target.fileName;
+        const isFile = target.folderType !== 1;
+        const parentPath = getParentFolderPath(sourcePath);
+        const destinationItemPath = buildDestinationItemPath(
+          destinationFolderPath,
+          fileName,
+        );
+
+        try {
+          if (operation === "copy") {
+            if (isFile) {
+              await sp.web
+                .getFileByServerRelativePath(sourcePath)
+                .copyByPath(destinationItemPath, true);
+            } else {
+              await sp.web
+                .getFolderByServerRelativePath(sourcePath)
+                .copyByPath(destinationItemPath);
+            }
+          } else if (isFile) {
+            await sp.web
+              .getFileByServerRelativePath(sourcePath)
+              .moveByPath(destinationItemPath, true);
+          } else {
+            await sp.web
+              .getFolderByServerRelativePath(sourcePath)
+              .moveByPath(destinationItemPath);
+          }
+
+          invalidateFolderCaches(
+            parentPath,
+            destinationFolderPath,
+            sourcePath,
+            isFile,
+          );
+
+          await logActivity({
+            title: fileName,
+            action: operation === "copy" ? "Copy To" : "Move To",
+            fromPath: sourcePath,
+            toPath: destinationItemPath,
+            result: "Success",
+          });
+          successCount += 1;
+        } catch (error: any) {
+          console.error("executeCopyMove item error:", error);
+          failedNames.push(fileName || "item");
+          await logActivity({
+            title: fileName,
+            action: operation === "copy" ? "Copy To" : "Move To",
+            fromPath: sourcePath,
+            toPath: destinationItemPath,
+            result: "Failed",
+          });
         }
-      } else if (isFile) {
-        await sp.web
-          .getFileByServerRelativePath(sourcePath)
-          .moveByPath(destinationItemPath, true);
-      } else {
-        await sp.web
-          .getFolderByServerRelativePath(sourcePath)
-          .moveByPath(destinationItemPath);
       }
 
-      invalidateFolderCaches(
-        parentPath,
-        destinationFolderPath,
-        sourcePath,
-        isFile,
-      );
-      await refreshViewsAfterCopyMove(
-        parentPath,
-        destinationFolderPath,
-        sourcePath,
-        copyMoveOperation,
-      );
+      if (successCount) {
+        await refreshViewsAfterCopyMove(
+          getParentFolderPath(targets[0].fileRef),
+          destinationFolderPath,
+          targets[0].fileRef,
+          operation,
+        );
+        if (operation === "move") {
+          targets.forEach((target) => removeMovedItemFromView(target.fileRef));
+        }
+        clearTableSelection();
+      }
 
-      await logActivity({
-        title: fileName,
-        action: copyMoveOperation === "copy" ? "Copy To" : "Move To",
-        fromPath: sourcePath,
-        toPath: destinationItemPath,
-        result: "Success",
-      });
-
-      toastFunc(
-        "success",
-        "Success",
-        `${isFile ? "File" : "Folder"} ${copyMoveOperation === "copy" ? "copied" : "moved"} successfully`,
-      );
-      closeCopyMoveDialog();
+      if (failedNames.length && successCount) {
+        toastFunc(
+          "error",
+          `${operation === "copy" ? "Copy" : "Move"} partially completed`,
+          `${successCount} succeeded. Failed: ${failedNames.join(", ")}`,
+        );
+      } else if (failedNames.length) {
+        toastFunc(
+          "error",
+          "Error",
+          failedNames.length === 1
+            ? `Failed to ${operation} "${failedNames[0]}"`
+            : `Failed to ${operation} ${failedNames.length} items`,
+        );
+      } else {
+        toastFunc(
+          "success",
+          "Success",
+          successCount === 1
+            ? `${targets[0].folderType === 1 ? "Folder" : "File"} ${
+                operation === "copy" ? "copied" : "moved"
+              } successfully`
+            : `${successCount} items ${
+                operation === "copy" ? "copied" : "moved"
+              } successfully`,
+        );
+      }
     } catch (error: any) {
       console.error("executeCopyMove error:", error);
-      await logActivity({
-        title: fileName,
-        action: copyMoveOperation === "copy" ? "Copy To" : "Move To",
-        fromPath: sourcePath,
-        toPath: destinationItemPath,
-        result: "Failed",
-      });
-      const rawMessage = String(error?.message || "");
-      const message =
-        rawMessage.includes("already exists") ||
-        rawMessage.includes("SPException") ||
-        rawMessage.includes("0x80070050")
-          ? "A file or folder with that name already exists in the destination."
-          : `Failed to ${copyMoveOperation === "copy" ? "copy" : "move"}`;
-      toastFunc("error", "Error", message);
+      toastFunc(
+        "error",
+        "Error",
+        `Failed to ${operation === "copy" ? "copy" : "move"}`,
+      );
     } finally {
       setLoader(false);
     }
@@ -5878,17 +9142,11 @@ const Loan = (props: ILoanProps) => {
 
   // Load initial sponsor and loan data on component mount.
   useEffect(() => {
-    const handleOutsideClick = (event: MouseEvent) => {
-      menu.current?.hide(event as any);
-      menuRef.current?.hide(event as any);
-    };
-    document.addEventListener("click", handleOutsideClick);
     setLoader(true);
     getSponsorData().catch((error) => console.error(error));
-    return () => document.removeEventListener("click", handleOutsideClick);
   }, []);
 
-  // Column widths for the loan table (must sum to ~100% per view).
+  // Column widths for the loan table (must sum to ~100% for visible columns).
   const isRootDashboard = !currentFolder;
   const isTaxonomyFolder =
     !!currentFolder &&
@@ -5898,38 +9156,80 @@ const Loan = (props: ILoanProps) => {
 
   // Root dashboard: Name | Sponsor | Created By | Created On | Modified On | Action
   // (metadata columns only show inside taxonomy folders)
+  // When Action is hidden (multi-select), redistribute that width across remaining columns.
   const colWidth = isRootDashboard
-    ? {
-        name: "20%",
-        sponsor: "18%",
-        createdBy: "18%",
-        createdOn: "10%",
-        modifiedOn: "10%",
-        action: "8%",
-      }
-    : isTaxonomyFolder
+    ? hideActionColumn
       ? {
-          name: "22%",
-          sponsor: "14%",
-          meta: "20%",
-          createdBy: "16%",
-          createdOn: "9%",
-          modifiedOn: "9%",
-          action: "7%",
+          name: "30%",
+          sponsor: "22%",
+          createdBy: "22%",
+          createdOn: "13%",
+          modifiedOn: "13%",
+          action: "0%",
         }
       : {
-          name: "28%",
-          sponsor: "18%",
-          createdBy: "22%",
-          createdOn: "10%",
-          modifiedOn: "10%",
-          action: "8%",
-        };
+          name: "26%",
+          sponsor: "20%",
+          createdBy: "20%",
+          createdOn: "12%",
+          modifiedOn: "12%",
+          action: "56px",
+        }
+    : isTaxonomyFolder
+      ? hideActionColumn
+        ? {
+            name: "26%",
+            sponsor: "16%",
+            meta: "22%",
+            createdBy: "16%",
+            createdOn: "10%",
+            modifiedOn: "10%",
+            action: "0%",
+          }
+        : {
+            name: "22%",
+            sponsor: "14%",
+            meta: "18%",
+            createdBy: "14%",
+            createdOn: "11%",
+            modifiedOn: "11%",
+            action: "56px",
+          }
+      : hideActionColumn
+        ? {
+            name: "34%",
+            sponsor: "20%",
+            createdBy: "22%",
+            createdOn: "12%",
+            modifiedOn: "12%",
+            action: "0%",
+          }
+        : {
+            name: "28%",
+            sponsor: "18%",
+            createdBy: "20%",
+            createdOn: "12%",
+            modifiedOn: "12%",
+            action: "56px",
+          };
 
-  const columnSize = (width: string) => ({
-    style: { width, maxWidth: width },
-    headerStyle: { width, maxWidth: width },
-  });
+  const columnSize = (width: string) => {
+    const isFixedPx = width.endsWith("px");
+    return {
+      style: {
+        width,
+        ...(isFixedPx
+          ? { minWidth: width, maxWidth: width }
+          : { minWidth: 0 }),
+      },
+      headerStyle: {
+        width,
+        ...(isFixedPx
+          ? { minWidth: width, maxWidth: width }
+          : { minWidth: 0 }),
+      },
+    };
+  };
   const breadcrumbSegments = getBreadcrumbSegments();
   const hiddenBreadcrumbFolderNames = breadcrumbSegments
     .slice(1, -2)
@@ -6081,6 +9381,8 @@ const Loan = (props: ILoanProps) => {
               icon="pi pi-refresh"
               className={styles.refreshBtn}
               onClick={onReset}
+              title="Refresh"
+              aria-label="Refresh"
             />
             {canShowRequestFolder && (
               <Button
@@ -6123,13 +9425,97 @@ const Loan = (props: ILoanProps) => {
               </>
             )}
           </div>
+
+          {canShowMultiSelect && selectedItems.length > 0 && (
+            <div className={styles.bulkActionBar} data-has-selection="true">
+              <div className={styles.bulkActionInfo}>
+                <i
+                  className={`pi pi-check-square ${styles.bulkActionIcon}`}
+                  aria-hidden
+                />
+                <span className={styles.bulkActionCount}>
+                  {selectedItems.length}{" "}
+                  {selectedItems.length === 1 ? "item" : "items"} selected
+                </span>
+                <button
+                  type="button"
+                  className={styles.bulkActionClear}
+                  onClick={clearTableSelection}
+                  title="Clear selection"
+                >
+                  Clear
+                </button>
+              </div>
+              <div className={styles.bulkActionButtons}>
+                <Button
+                  label="Download"
+                  icon="pi pi-download"
+                  className={styles.bulkActionBtn}
+                  title="Download selected items"
+                  onClick={() => void downloadItems(selectedItems)}
+                />
+                <Button
+                  label="Move To"
+                  icon="pi pi-arrow-right-arrow-left"
+                  className={styles.bulkActionBtn}
+                  title="Move selected items"
+                  onClick={() =>
+                    void openCopyMoveDialog(selectedItems, "move")
+                  }
+                />
+                <Button
+                  label="Copy To"
+                  icon="pi pi-copy"
+                  className={styles.bulkActionBtn}
+                  title="Copy selected items"
+                  onClick={() =>
+                    void openCopyMoveDialog(selectedItems, "copy")
+                  }
+                />
+                <Button
+                  label="Hyperlink"
+                  icon="pi pi-link"
+                  className={styles.bulkActionBtn}
+                  title="Hyperlink selected files or folders"
+                  onClick={() => void openHyperlinkDialog(selectedItems)}
+                />
+                <Button
+                  label="Delete"
+                  icon="pi pi-trash"
+                  className={`${styles.bulkActionBtn} ${styles.bulkActionDelete}`}
+                  title="Delete selected items"
+                  onClick={() => {
+                    const targets = getBulkActionItems(selectedItems);
+                    if (!targets.length) {
+                      toastFunc(
+                        "warn",
+                        "Warning",
+                        "No valid files or folders selected",
+                      );
+                      return;
+                    }
+                    setDeleteTargets(targets);
+                    setshowDeleteDialog(true);
+                  }}
+                />
+              </div>
+            </div>
+          )}
+
           {/* ── DataTable — always reflects the CURRENT folder level only ── */}
           <div className={styles.tableContainer}>
               <DataTable
-                value={displayItems}
+                value={tableRows}
                 paginator
-                rows={10}
+                first={tableFirst}
+                rows={tableRowsPerPage}
                 rowsPerPageOptions={[10, 25, 50, 100]}
+                onPage={(event) => {
+                  setTableFirst(event.first);
+                  setTableRowsPerPage(event.rows);
+                  // Selection applies to one page at a time.
+                  clearTableSelection();
+                }}
                 emptyMessage={
                   currentFolder
                     ? "This folder is empty."
@@ -6138,11 +9524,36 @@ const Loan = (props: ILoanProps) => {
                 tableStyle={{ width: "100%", tableLayout: "fixed" }}
                 paginatorTemplate="CurrentPageReport RowsPerPageDropdown FirstPageLink PrevPageLink PageLinks NextPageLink LastPageLink"
                 currentPageReportTemplate="Showing {first} to {last} of {totalRecords} records"
-                className={styles.table}
+                className={`${styles.table}${
+                  hideActionColumn ? ` ${styles.tableActionHidden}` : ""
+                }`}
+                dataKey="selectionKey"
                 rowClassName={(row: ILoanRecord) =>
-                  isHighlightedOriginalFile(row) ? styles.originalFileRow : ""
+                  [
+                    row.isHyperlink ? styles.hyperlinkRow : "",
+                    isHighlightedOriginalFile(row) ? styles.originalFileRow : "",
+                    isRowSelected(row) ? "loan-row-selected" : "",
+                  ]
+                    .filter(Boolean)
+                    .join(" ")
                 }
+                {...(tableSelectionProps as object)}
               >
+              {canShowMultiSelect && (
+                <Column
+                  selectionMode="multiple"
+                  headerStyle={{
+                    width: "3.2rem",
+                    textAlign: "center",
+                    verticalAlign: "middle",
+                  }}
+                  bodyStyle={{
+                    width: "3.2rem",
+                    textAlign: "center",
+                    verticalAlign: "middle",
+                  }}
+                />
+              )}
               <Column
                 field="fileName"
                 header={!currentFolder ? "Loan":"Subfolder"}
@@ -6192,6 +9603,7 @@ const Loan = (props: ILoanProps) => {
                 />
               )}
               <Column
+                field="createdby"
                 header="Created By"
                 body={createdByBodyTemplate}
                 sortable
@@ -6211,171 +9623,238 @@ const Loan = (props: ILoanProps) => {
                 sortable
                 {...columnSize(colWidth.modifiedOn)}
               />
-              <Column
-                header="Action"
-                {...columnSize(colWidth.action)}
-                body={actionTemplate}
-              />
+              {!hideActionColumn && (
+                <Column
+                  header="Action"
+                  {...columnSize(colWidth.action)}
+                  align="center"
+                  alignHeader="center"
+                  headerClassName={styles.actionColumn}
+                  bodyClassName={styles.actionColumn}
+                  body={actionTemplate}
+                />
+              )}
             </DataTable>
           </div>
           {/* Rename Dialog */}
-          <Dialog
-            visible={showRename}
-            className={styles.renameDialog}
-            style={{ width: "420px" }}
-            onHide={() => setShowRename(false)}
-            showCloseIcon={false}
-            showHeader={false}
-            draggable={false}
-            modal
-          >
-            <div className={styles.renameDialogHeader}>
-              <h3 className={styles.renameDialogTitle}>Rename</h3>
-            </div>
+          {renderLoanPortalModal(
+            showRename,
+            () => setShowRename(false),
+            <>
+              <div className={styles.renameDialogHeader}>
+                <h3 className={styles.renameDialogTitle}>Rename</h3>
+              </div>
 
-            <div className={styles.renameDialogBody}>
-              <label className={styles.renameFieldLabel}>
-                {selectedFolder?.folderType === 1 ? "Folder name" : "File name"}
-              </label>
-              <div className={styles.renameInputRow}>
-                <InputText
-                  className={`singlelineText ${styles.renameInput}`}
-                  placeholder={
-                    selectedFolder?.folderType === 1
-                      ? "Enter folder name"
-                      : "Enter file name"
-                  }
-                  value={folderName}
-                  onChange={(e) => setFolderName(e.target.value)}
+              <div className={styles.renameDialogBody}>
+                <label className={styles.renameFieldLabel}>
+                  {selectedFolder?.folderType === 1
+                    ? "Folder name"
+                    : "File name"}
+                </label>
+                <div className={styles.renameInputRow}>
+                  <InputText
+                    className={`singlelineText ${styles.renameInput}`}
+                    placeholder={
+                      selectedFolder?.folderType === 1
+                        ? "Enter folder name"
+                        : "Enter file name"
+                    }
+                    value={folderName}
+                    onChange={(e) => setFolderName(e.target.value)}
+                  />
+                  {selectedFolder?.folderType !== 1 && (
+                    <span className={styles.renameFileExtension}>
+                      {`.${selectedFolder?.fileName?.split(".").pop()}`}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div className={styles.renameDialogFooter}>
+                <Button
+                  className="cancelBtn"
+                  icon="pi pi-times"
+                  label="Cancel"
+                  onClick={() => setShowRename(false)}
                 />
-                {selectedFolder?.folderType !== 1 && (
-                  <span className={styles.renameFileExtension}>
-                    {`.${selectedFolder?.fileName?.split(".").pop()}`}
-                  </span>
+                <Button
+                  className="submitBtn"
+                  label="Update"
+                  icon="pi pi-check"
+                  disabled={!folderName.trim()}
+                  onClick={() =>
+                    selectedFolder &&
+                    renameFolder(selectedFolder.fileRef, folderName)
+                  }
+                />
+              </div>
+            </>,
+            styles.loanModalRename,
+          )}
+          {/* Edit Tags Dialog */}
+          {renderLoanPortalModal(
+            showEditTagDialog,
+            closeEditTagDialog,
+            <>
+              <div className={styles.renameDialogHeader}>
+                <h3 className={styles.renameDialogTitle}>Edit Tags</h3>
+                {editTagTarget?.fileName && (
+                  <p className={styles.editTagSubtitle}>
+                    {editTagTarget.fileName}
+                  </p>
                 )}
               </div>
-            </div>
 
-            <div className={styles.renameDialogFooter}>
-              <Button
-                className="cancelBtn"
-                icon="pi pi-times"
-                label="Cancel"
-                onClick={() => setShowRename(false)}
-              />
-              <Button
-                className="submitBtn"
-                label="Update"
-                icon="pi pi-check"
-                disabled={!folderName.trim()}
-                onClick={() =>
-                  selectedFolder &&
-                  renameFolder(selectedFolder.fileRef, folderName)
-                }
-              />
-            </div>
-          </Dialog>
-          {/* Edit Tags Dialog */}
-          <Dialog
-            visible={showEditTagDialog}
-            className={styles.editTagDialog}
-            style={{ width: "560px" }}
-            onHide={closeEditTagDialog}
-            showCloseIcon={false}
-            showHeader={false}
-            draggable={false}
-            modal
-          >
-            <div className={styles.renameDialogHeader}>
-              <h3 className={styles.renameDialogTitle}>Edit Tags</h3>
-              {editTagTarget?.fileName && (
-                <p className={styles.editTagSubtitle}>{editTagTarget.fileName}</p>
-              )}
-            </div>
+              <div className={styles.renameDialogBody}>
+                {editTagLoading ? (
+                  <div className={styles.editTagLoading}>Loading tags…</div>
+                ) : editTagCategory ? (
+                  <div className={styles.editTagField}>
+                    <label className={styles.uploadFieldLabel}>
+                      {editTagCategory} tag
+                    </label>
+                    <TaxonomyTagPicker
+                      key={`edit-tag-${editTagCategory}-${
+                        editTagTarget?.id ?? "none"
+                      }`}
+                      category={editTagCategory}
+                      tree={editTagTrees[editTagCategory] || []}
+                      value={editTagTermIds[editTagCategory] || []}
+                      placeholder={`Select ${editTagCategory} tags`}
+                      disabled={editTagSaving}
+                      onChange={(termIds) =>
+                        setEditTagTermIds((prev) => ({
+                          ...prev,
+                          [editTagCategory]: termIds,
+                        }))
+                      }
+                    />
+                  </div>
+                ) : null}
+              </div>
 
-            <div className={styles.renameDialogBody}>
-              {editTagLoading ? (
-                <div className={styles.editTagLoading}>Loading tags…</div>
-              ) : editTagCategory ? (
-                <div className={styles.editTagField}>
-                  <label className={styles.uploadFieldLabel}>
-                    {editTagCategory} tag
-                  </label>
-                  <TaxonomyTagPicker
-                    key={`edit-tag-${editTagCategory}-${editTagTarget?.id ?? "none"}`}
-                    category={editTagCategory}
-                    tree={editTagTrees[editTagCategory] || []}
-                    value={editTagTermIds[editTagCategory] || []}
-                    placeholder={`Select ${editTagCategory} tags`}
-                    disabled={editTagSaving}
-                    onChange={(termIds) =>
-                      setEditTagTermIds((prev) => ({
-                        ...prev,
-                        [editTagCategory]: termIds,
-                      }))
-                    }
-                  />
-                </div>
-              ) : null}
-            </div>
+              <div className={styles.renameDialogFooter}>
+                <Button
+                  className="cancelBtn"
+                  icon="pi pi-times"
+                  label="Cancel"
+                  disabled={editTagSaving}
+                  onClick={() => closeEditTagDialog()}
+                />
+                <Button
+                  className="submitBtn"
+                  label={editTagSaving ? "Updating…" : "Update"}
+                  icon={
+                    editTagSaving ? "pi pi-spin pi-spinner" : "pi pi-check"
+                  }
+                  disabled={editTagLoading || editTagSaving}
+                  onClick={() => void saveEditTags()}
+                />
+              </div>
+            </>,
+            undefined,
+            { allowMaskClose: !editTagSaving },
+          )}
+          {/* Request Tag Dialog */}
+          {renderLoanPortalModal(
+            showRequestTagDialog,
+            closeRequestTagDialog,
+            <>
+              <div className={styles.renameDialogHeader}>
+                <h3 className={styles.renameDialogTitle}>Request Tag</h3>
+              </div>
 
-            <div className={styles.renameDialogFooter}>
-              <Button
-                className="cancelBtn"
-                icon="pi pi-times"
-                label="Cancel"
-                disabled={editTagSaving}
-                onClick={closeEditTagDialog}
-              />
-              <Button
-                className="submitBtn"
-                label={editTagSaving ? "Updating…" : "Update"}
-                icon={editTagSaving ? "pi pi-spin pi-spinner" : "pi pi-check"}
-                disabled={editTagLoading || editTagSaving}
-                onClick={() => void saveEditTags()}
-              />
-            </div>
-          </Dialog>
+              <div className={styles.renameDialogBody}>
+                <label
+                  className={styles.renameFieldLabel}
+                  htmlFor="request-tag-type"
+                >
+                  Tag Type
+                </label>
+                <Dropdown
+                  inputId="request-tag-type"
+                  className={styles.renameInput}
+                  value={requestTagType}
+                  options={TAG_REQUEST_TYPE_OPTIONS.filter(
+                    (option) => option.value === requestTagType,
+                  )}
+                  onChange={(e) => setRequestTagType(e.value)}
+                  placeholder="Select tag type"
+                  disabled
+                  appendTo={
+                    typeof document !== "undefined" ? document.body : undefined
+                  }
+                  style={{ width: "100%" }}
+                />
+
+                <label
+                  className={styles.renameFieldLabel}
+                  htmlFor="request-tag-name"
+                  style={{ marginTop: 14, display: "block" }}
+                >
+                  New Tag
+                </label>
+                <InputText
+                  id="request-tag-name"
+                  className={styles.renameInput}
+                  value={requestTagName}
+                  onChange={(e) => setRequestTagName(e.target.value)}
+                  placeholder="Enter new tag name"
+                  disabled={requestTagSaving}
+                  autoFocus
+                  style={{ width: "100%" }}
+                />
+              </div>
+
+              <div className={styles.renameDialogFooter}>
+                <Button
+                  className="cancelBtn"
+                  icon="pi pi-times"
+                  label="Cancel"
+                  disabled={requestTagSaving}
+                  onClick={() => closeRequestTagDialog()}
+                />
+                <Button
+                  className="submitBtn"
+                  label={requestTagSaving ? "Saving…" : "Save"}
+                  icon={
+                    requestTagSaving ? "pi pi-spin pi-spinner" : "pi pi-check"
+                  }
+                  disabled={requestTagSaving}
+                  onClick={() => void submitRequestTag()}
+                />
+              </div>
+            </>,
+            styles.loanModalRename,
+            { allowMaskClose: !requestTagSaving },
+          )}
           {/* ── Share dialog (embedded SharePoint UI) ── */}
-          <Dialog
-            visible={showShareDialog}
-            className={styles.shareDialog}
-            style={{ width: `${SHARE_DIALOG_WIDTH}px` }}
-            onHide={closeShareDialog}
-            showCloseIcon={false}
-            showHeader={false}
-            draggable={false}
-            resizable={false}
-            modal
-            dismissableMask
-          >
-            {shareDialogUrl && (
-              <iframe
-                ref={shareIframeRef}
-                title={`Share ${shareItemName}`}
-                src={shareDialogUrl}
-                className={styles.shareDialogFrame}
-                style={{
-                  width: SHARE_DIALOG_WIDTH,
-                  height: SHARE_DIALOG_HEIGHT,
-                }}
-                onLoad={() =>
-                  scheduleShareDialogBranding(shareIframeRef.current)
-                }
-              />
-            )}
-          </Dialog>
+          {renderLoanPortalModal(
+            showShareDialog,
+            closeShareDialog,
+            <>
+              {shareDialogUrl && (
+                <iframe
+                  ref={shareIframeRef}
+                  title={`Share ${shareItemName}`}
+                  src={shareDialogUrl}
+                  className={styles.shareDialogFrame}
+                  style={{
+                    width: SHARE_DIALOG_WIDTH,
+                    height: SHARE_DIALOG_HEIGHT,
+                  }}
+                  onLoad={() =>
+                    scheduleShareDialogBranding(shareIframeRef.current)
+                  }
+                />
+              )}
+            </>,
+            styles.loanModalShare,
+          )}
           {/* copy link dialog */}
-          <Dialog
-            visible={showLinkDialog}
-            onHide={() => setShowLinkDialog(false)}
-            showHeader={false}
-            draggable={false}
-            resizable={false}
-            modal
-            style={{ width: "420px" }}
-            className={styles.linkCopiedDialog}
-          >
+          {renderLoanPortalModal(
+            showLinkDialog,
+            () => setShowLinkDialog(false),
             <div className={styles.linkCopiedContent}>
               <div className={styles.linkCopiedIcon}>
                 <i className="pi pi-check" />
@@ -6396,32 +9875,31 @@ const Loan = (props: ILoanProps) => {
               >
                 <i className="pi pi-times" />
               </button>
-            </div>
-          </Dialog>
+            </div>,
+            styles.loanModalRename,
+          )}
           {/* ── Version History Dialog ───────────────────────────── */}
-          <Dialog
-            visible={showVersionHistory}
-            className={
-              versionActionDialog.visible
-                ? `${styles.versionDialog} ${styles.deleteDialog}`
-                : `${styles.versionDialog} ${styles.versionDetailsDialog}`
-            }
-            style={{
-              width: versionActionDialog.visible ? "440px" : "640px",
-              maxWidth: "94vw",
-            }}
-            onHide={() =>
-              versionActionDialog.visible
-                ? closeVersionActionDialog()
-                : versionDetails
-                ? setVersionDetails(null)
-                : closeVersionHistoryDialog()
-            }
-            showHeader={false}
-            draggable={false}
-            modal
-            closable={!versionHistoryLoading && !versionActionLoading}
-          >
+          {renderLoanPortalModal(
+            showVersionHistory,
+            () => {
+              if (versionHistoryLoading || versionActionLoading) return;
+              if (versionActionDialog.visible) {
+                closeVersionActionDialog();
+                return;
+              }
+              if (versionDetails) {
+                setVersionDetails(null);
+                return;
+              }
+              closeVersionHistoryDialog();
+            },
+            <div
+              className={
+                versionActionDialog.visible
+                  ? `${styles.versionDialog} ${styles.deleteDialog}`
+                  : `${styles.versionDialog} ${styles.versionDetailsDialog}`
+              }
+            >
             {versionActionDialog.visible ? (
               <div className={styles.deleteDialogInner}>
                 <div
@@ -6703,8 +10181,18 @@ const Loan = (props: ILoanProps) => {
 
                 <div className={styles.versionList}>
                   {versionHistoryLoading ? (
-                    <div className={styles.versionLoader}>
-                      <Loader />
+                    <div
+                      className={styles.versionLoader}
+                      role="status"
+                      aria-live="polite"
+                      aria-busy="true"
+                    >
+                      <i
+                        className={`pi pi-spin pi-spinner ${styles.versionLoaderIcon}`}
+                      />
+                      <span className={styles.versionLoaderText}>
+                        Loading version history…
+                      </span>
                     </div>
                   ) : versionHistory.length ? (
                     versionHistory.map((row) =>
@@ -6728,19 +10216,20 @@ const Loan = (props: ILoanProps) => {
                 </div>
               </>
             )}
-          </Dialog>
+            </div>,
+            versionActionDialog.visible
+              ? styles.loanModalNarrow
+              : styles.loanModalWide,
+            {
+              allowMaskClose:
+                !versionHistoryLoading && !versionActionLoading,
+            },
+          )}
 
-          <Dialog
-            visible={showFileUpload}
-            className={styles.fileUploadDialog}
-            style={{ width: "520px" }}
-            onHide={closeFileUploadDialog}
-            showCloseIcon={false}
-            showHeader={false}
-            draggable={false}
-            modal
-            blockScroll
-          >
+          {renderLoanPortalModal(
+            showFileUpload,
+            closeFileUploadDialog,
+            <div className={styles.fileUploadDialog}>
             <div className={styles.fileUploadDialogHeader}>
               <h3 className={styles.fileUploadDialogTitle}>File Upload</h3>
             </div>
@@ -6760,7 +10249,11 @@ const Loan = (props: ILoanProps) => {
               <div
                 className={`${styles.uploadArea} ${
                   uploadDragOver ? styles.uploadDragOver : ""
-                } ${uploadFiles.length ? styles.uploadHasFile : ""}`}
+                } ${
+                  uploadFiles.length || uploadEmptyFolders.length
+                    ? styles.uploadHasFile
+                    : ""
+                }`}
                 onDragEnter={(e) => {
                   e.preventDefault();
                   setUploadDragOver(true);
@@ -6774,75 +10267,102 @@ const Loan = (props: ILoanProps) => {
                   setUploadDragOver(false);
                 }}
                 onDrop={onUploadDrop}
-                onClick={() => {
-                  if (!fileUploading) fileUploadInputRef.current?.click();
-                }}
-                role="button"
-                tabIndex={0}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    fileUploadInputRef.current?.click();
-                  }
-                }}
               >
-                <input
-                  ref={fileUploadInputRef}
-                  type="file"
-                  multiple
-                  className={styles.uploadHiddenInput}
-                  onChange={onUploadFileInputChange}
-                  disabled={fileUploading}
-                />
-                {uploadFiles.length ? (
+                {uploadFiles.length || uploadEmptyFolders.length ? (
                   <>
                     <div className={styles.uploadTitle}>
-                      {uploadFiles.length} of 5 files selected
+                      {uploadFiles.length
+                        ? `${uploadFiles.length} of ${MAX_LOCAL_UPLOAD_FILES} files selected`
+                        : "Folder structure selected"}
+                      {uploadEmptyFolders.length
+                        ? ` · ${uploadEmptyFolders.length} empty ${
+                            uploadEmptyFolders.length === 1
+                              ? "folder"
+                              : "folders"
+                          }`
+                        : ""}
                     </div>
                     <div data-upload-file-list>
-                      {uploadFiles.map((file, index) => (
-                        <div
-                          key={`${file.name}-${file.size}-${file.lastModified}`}
-                          data-upload-file-row
-                        >
-                          <i className="pi pi-file" />
-                          <span title={file.name}>{file.name}</span>
-                          <button
-                            type="button"
-                            data-upload-remove-file
-                            aria-label={`Remove ${file.name}`}
-                            disabled={fileUploading}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setUploadFiles((currentFiles) =>
-                                currentFiles.filter(
-                                  (_, fileIndex) => fileIndex !== index,
-                                ),
-                              );
-                            }}
-                          >
-                            <i className="pi pi-times" />
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                    <div className={styles.uploadText}>
-                      {uploadFiles.length < 5
-                        ? "Click or drop more files to add"
-                        : "Maximum of 5 files selected"}
+                      {uploadFiles.map((item) => {
+                        const displayPath = getLocalUploadDisplayPath(item);
+                        return (
+                          <div key={item.id} data-upload-file-row>
+                            <i
+                              className={
+                                item.relativeFolderPath
+                                  ? "pi pi-folder"
+                                  : "pi pi-file"
+                              }
+                            />
+                            <span title={displayPath}>{displayPath}</span>
+                            <button
+                              type="button"
+                              data-upload-remove-file
+                              aria-label={`Remove ${displayPath}`}
+                              disabled={fileUploading}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setUploadFiles((currentFiles) =>
+                                  currentFiles.filter(
+                                    (current) => current.id !== item.id,
+                                  ),
+                                );
+                              }}
+                            >
+                              <i className="pi pi-times" />
+                            </button>
+                          </div>
+                        );
+                      })}
                     </div>
                   </>
                 ) : (
                   <>
                     <i className={`pi pi-cloud-upload ${styles.uploadIcon}`} />
                     <div className={styles.uploadTitle}>
-                      Drag & drop a file here
+                      Drag & drop files or folders
                     </div>
                     <div className={styles.uploadText}>
-                      or click to browse — maximum 5 files
+                      Or browse files / folders — max {MAX_LOCAL_UPLOAD_FILES}{" "}
+                      files
                     </div>
                   </>
                 )}
+
+                <div className={styles.uploadSelectActions}>
+                  <label
+                    className={styles.uploadSelectBtn}
+                    data-disabled={fileUploading ? "true" : "false"}
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <input
+                      ref={fileUploadInputRef}
+                      type="file"
+                      multiple
+                      className={styles.uploadHiddenInput}
+                      onChange={onUploadFileInputChange}
+                      disabled={fileUploading}
+                    />
+                    <i className="pi pi-file" />
+                    Select files
+                  </label>
+                  <label
+                    className={styles.uploadSelectBtn}
+                    data-disabled={fileUploading ? "true" : "false"}
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <input
+                      ref={bindFolderUploadInput}
+                      type="file"
+                      multiple
+                      className={styles.uploadHiddenInput}
+                      onChange={onUploadFileInputChange}
+                      disabled={fileUploading}
+                    />
+                    <i className="pi pi-folder" />
+                    Select folder
+                  </label>
+                </div>
               </div>
 
               <div className={styles.uploadTagSection}>
@@ -6919,37 +10439,33 @@ const Loan = (props: ILoanProps) => {
                       )} of ${uploadProgress.total}…`
                     : uploadFiles.length > 1
                       ? `Upload ${uploadFiles.length} Files`
-                      : "Upload"
+                      : uploadFiles.length === 1
+                        ? "Upload"
+                        : uploadEmptyFolders.length
+                          ? "Create Folders"
+                          : "Upload"
                 }
                 icon={
                   fileUploading ? "pi pi-spin pi-spinner" : "pi pi-upload"
                 }
                 className="submitBtn"
                 disabled={
-                  !uploadFiles.length || fileUploading || uploadTagsLoading
+                  (!uploadFiles.length && !uploadEmptyFolders.length) ||
+                  fileUploading ||
+                  uploadTagsLoading
                 }
                 onClick={() => void confirmFileUpload()}
               />
             </div>
-          </Dialog>
+            </div>,
+            styles.loanModalUpload,
+            { allowMaskClose: !fileUploading },
+          )}
 
-          <Dialog
-            visible={fileUploading && uploadProgress.total > 0}
-            className={styles.fileUploadDialog}
-            style={{ width: "520px", maxWidth: "calc(100vw - 32px)" }}
-            onHide={() => undefined}
-            showCloseIcon={false}
-            showHeader={false}
-            closable={false}
-            closeOnEscape={false}
-            dismissableMask={false}
-            draggable={false}
-            modal
-            blockScroll
-            appendTo={document.body}
-            baseZIndex={2000}
-          >
-              <div data-loan-upload-progress-card>
+          {renderLoanPortalModal(
+            fileUploading && uploadProgress.total > 0,
+            () => undefined,
+            <div data-loan-upload-progress-card>
                 <div data-loan-upload-progress-header>
                   <div
                     data-loan-upload-progress-icon={
@@ -7030,178 +10546,236 @@ const Loan = (props: ILoanProps) => {
                     ? "Finishing up..."
                     : "Please keep this page open until the upload finishes."}
                 </p>
-              </div>
-          </Dialog>
+              </div>,
+            styles.loanModalUpload,
+            { allowMaskClose: false },
+          )}
 
-          {/* subfolder dialog */}
-          <Dialog
-            visible={showCreateFolder}
-            className={styles.createFolderDialog}
-            style={{ width: "420px" }}
-            onHide={() => {
+          {/* subfolder / request folder dialog */}
+          {renderLoanPortalModal(
+            showCreateFolder,
+            () => {
               if (requestFolderLoading) return;
               isRequestFolderDialogRef.current = false;
               setShowCreateFolder(false);
               setIsRequestFolderDialog(false);
-            }}
-            showCloseIcon={false}
-            showHeader={false}
-            draggable={false}
-            modal
-          >
-            <div className={styles.createFolderDialogHeader}>
-              <h3 className={styles.createFolderDialogTitle}>
-                {isRequestFolderDialog ? "Request Folder" : "Create Sub-Folder"}
-              </h3>
-            </div>
-
-            <div className={styles.createFolderDialogBody}>
-              <label className={styles.createFolderFieldLabel}>
-                Folder Name <span className={styles.required}>*</span>
-              </label>
-              <InputText
-                className={`singlelineText ${styles.createFolderInput}`}
-                placeholder="Enter folder name"
-                value={folderName}
-                onChange={(e) => setFolderName(e.target.value)}
-              />
-            </div>
-
-            <div className={styles.createFolderDialogFooter}>
-              <Button
-                className="cancelBtn"
-                icon="pi pi-times"
-                label="Cancel"
-                disabled={requestFolderLoading}
-                onClick={() => {
-                  isRequestFolderDialogRef.current = false;
-                  setShowCreateFolder(false);
-                  setIsRequestFolderDialog(false);
-                }}
-              />
-              <Button
-                label={
-                  isRequestFolderDialog
-                    ? requestFolderLoading
-                      ? "Requesting…"
-                      : "Request"
-                    : "Create"
-                }
-                icon={
-                  requestFolderLoading
-                    ? "pi pi-spin pi-spinner"
-                    : "pi pi-plus"
-                }
-                className="submitBtn"
-                disabled={!folderName.trim() || requestFolderLoading}
-                onClick={() =>
-                  void (isRequestFolderDialogRef.current
-                    ? submitFolderRequest()
-                    : createsubFolder())
-                }
-              />
-            </div>
-          </Dialog>
-          {/* ── Delete confirmation dialog ── */}
-          <Dialog
-            visible={showDeleteDialog}
-            className={styles.deleteDialog}
-            style={{ width: "440px" }}
-            onHide={closeDeleteDialog}
-            showCloseIcon={false}
-            showHeader={false}
-            draggable={false}
-            modal
-          >
-            <div className={styles.deleteDialogInner}>
-              <div className={styles.deleteDialogIcon}>
-                <i className="pi pi-trash" />
+            },
+            <>
+              <div className={styles.createFolderDialogHeader}>
+                <h3 className={styles.createFolderDialogTitle}>
+                  {isRequestFolderDialog
+                    ? "Request Folder"
+                    : "Create Sub-Folder"}
+                </h3>
               </div>
 
-              <h3 className={styles.deleteDialogTitle}>
-                Delete{" "}
-                {deleteTarget?.folderType === 1 ||
-                selectedRowRef.current?.folderType === 1
-                  ? "Folder"
-                  : "File"}
-              </h3>
-
-              <p className={styles.deleteDialogMessage}>
-                Are you sure you want to delete this item?
-              </p>
-
-              <div
-                className={styles.deleteDialogFileName}
-                title={
-                  deleteTarget?.fileName ||
-                  selectedRowRef.current?.fileName ||
-                  "this item"
-                }
-              >
-                {deleteTarget?.fileName ||
-                  selectedRowRef.current?.fileName ||
-                  "this item"}
+              <div className={styles.createFolderDialogBody}>
+                <label className={styles.createFolderFieldLabel}>
+                  Folder Name <span className={styles.required}>*</span>
+                </label>
+                <InputText
+                  className={`singlelineText ${styles.createFolderInput}`}
+                  placeholder="Enter folder name"
+                  value={folderName}
+                  onChange={(e) => setFolderName(e.target.value)}
+                />
               </div>
 
-              {(deleteTarget?.folderType === 1 ||
-                selectedRowRef.current?.folderType === 1) && (
-                <p className={styles.deleteDialogHint}>
-                  All files and subfolders inside it will also be removed.
-                </p>
-              )}
-
-              <div className={styles.deleteDialogFooter}>
+              <div className={styles.createFolderDialogFooter}>
                 <Button
                   className="cancelBtn"
-                  label="Cancel"
                   icon="pi pi-times"
-                  iconPos="left"
-                  disabled={deleteLoading}
-                  onClick={closeDeleteDialog}
-                />
-                <Button
-                  label={deleteLoading ? "Deleting…" : "Delete"}
-                  icon={
-                    deleteLoading ? "pi pi-spin pi-spinner" : "pi pi-trash"
-                  }
-                  iconPos="left"
-                  className={styles.deleteDialogConfirm}
-                  disabled={deleteLoading}
+                  label="Cancel"
+                  disabled={requestFolderLoading}
                   onClick={() => {
-                    void confirmDeleteItem();
+                    isRequestFolderDialogRef.current = false;
+                    setShowCreateFolder(false);
+                    setIsRequestFolderDialog(false);
                   }}
                 />
+                <Button
+                  label={
+                    isRequestFolderDialog
+                      ? requestFolderLoading
+                        ? "Requesting…"
+                        : "Request"
+                      : "Create"
+                  }
+                  icon={
+                    requestFolderLoading
+                      ? "pi pi-spin pi-spinner"
+                      : "pi pi-plus"
+                  }
+                  className="submitBtn"
+                  disabled={!folderName.trim() || requestFolderLoading}
+                  onClick={() =>
+                    void (isRequestFolderDialogRef.current
+                      ? submitFolderRequest()
+                      : createsubFolder())
+                  }
+                />
               </div>
-            </div>
-          </Dialog>
-          {/* ── Hyperlink file to a sponsor-associated loan ── */}
-          <Dialog
-            visible={showHyperlinkDialog}
-            className={styles.copyMoveDialog}
-            style={{ width: "520px", maxWidth: "calc(100vw - 32px)" }}
-            onHide={() => closeHyperlinkDialog()}
-            showCloseIcon={false}
-            showHeader={false}
-            draggable={false}
-            resizable={false}
-            modal
-          >
+            </>,
+            styles.loanModalRename,
+            { allowMaskClose: !requestFolderLoading },
+          )}
+          {/* ── Delete confirmation dialog (portal — avoids white SP header/nav) ── */}
+          {showDeleteDialog &&
+            typeof document !== "undefined" &&
+            createPortal(
+              <PrimeReactProvider value={loanPrimePortalProps}>
+                <div
+                  className={styles.loanOverlay}
+                  role="presentation"
+                  onMouseDown={(e) => {
+                    if (deleteLoading) return;
+                    if (isPrimeOverlayTarget(e.target)) return;
+                    if (e.target === e.currentTarget) closeDeleteDialog();
+                  }}
+                >
+                  <div
+                    className={`${styles.loanModal} ${styles.loanModalNarrow}`}
+                    role="dialog"
+                    aria-modal="true"
+                    onMouseDown={(e) => e.stopPropagation()}
+                  >
+                    <div className={styles.deleteDialogInner}>
+                      <div className={styles.deleteDialogIcon}>
+                        <i className="pi pi-trash" />
+                      </div>
+
+                      <h3 className={styles.deleteDialogTitle}>
+                        Delete{" "}
+                        {deleteTargets.length > 1
+                          ? "Items"
+                          : deleteTargets[0]?.folderType === 1
+                            ? "Folder"
+                            : "File"}
+                      </h3>
+
+                      <p className={styles.deleteDialogMessage}>
+                        {deleteTargets.length > 1
+                          ? `Are you sure you want to delete these ${deleteTargets.length} items?`
+                          : "Are you sure you want to delete this item?"}
+                      </p>
+
+                      <div
+                        className={styles.deleteDialogFileName}
+                        title={
+                          deleteTargets.length > 1
+                            ? deleteTargets
+                                .map((item) => item.fileName)
+                                .join(", ")
+                            : deleteTargets[0]?.fileName || "this item"
+                        }
+                      >
+                        {deleteTargets.length > 1
+                          ? `${deleteTargets.length} items selected`
+                          : deleteTargets[0]?.fileName || "this item"}
+                      </div>
+
+                      {deleteTargets.some((item) => item.folderType === 1) && (
+                        <p className={styles.deleteDialogHint}>
+                          All files and subfolders inside selected folders will
+                          also be removed.
+                        </p>
+                      )}
+
+                      <div className={styles.deleteDialogFooter}>
+                        <Button
+                          className="cancelBtn"
+                          label="Cancel"
+                          icon="pi pi-times"
+                          iconPos="left"
+                          disabled={deleteLoading}
+                          onClick={closeDeleteDialog}
+                        />
+                        <Button
+                          label={deleteLoading ? "Deleting…" : "Delete"}
+                          icon={
+                            deleteLoading
+                              ? "pi pi-spin pi-spinner"
+                              : "pi pi-trash"
+                          }
+                          iconPos="left"
+                          className={styles.deleteDialogConfirm}
+                          disabled={deleteLoading}
+                          onClick={() => {
+                            void confirmDeleteItem();
+                          }}
+                        />
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </PrimeReactProvider>,
+              document.body,
+            )}
+          {/* ── Hyperlink file/folder (portal — avoids white SP header/nav) ── */}
+          {showHyperlinkDialog &&
+            typeof document !== "undefined" &&
+            createPortal(
+              <PrimeReactProvider value={loanPrimePortalProps}>
+                <div
+                  className={styles.loanOverlay}
+                  role="presentation"
+                  onMouseDown={(e) => {
+                    if (hyperlinkLoading) return;
+                    if (isPrimeOverlayTarget(e.target)) return;
+                    if (e.target === e.currentTarget) closeHyperlinkDialog();
+                  }}
+                >
+                  <div
+                    className={styles.loanModal}
+                    role="dialog"
+                    aria-modal="true"
+                    onMouseDown={(e) => e.stopPropagation()}
+                  >
             <div data-copy-file-dialog>
               <div data-copy-file-header>
                 <div data-copy-file-header-icon>
                   <i className="pi pi-link" />
                 </div>
                 <div>
-                  <h3>Hyperlink File</h3>
-                  <p>Make this file available in another loan without copying it.</p>
+                  <h3>
+                    {hyperlinkTargets.length > 1
+                      ? "Hyperlink Items"
+                      : isFolderRecord(hyperlinkTarget)
+                        ? "Hyperlink Folder"
+                        : "Hyperlink File"}
+                  </h3>
+                  <p>
+                    {hyperlinkTargets.length > 1
+                      ? "Make the selected files/folders available in another loan without copying them."
+                      : isFolderRecord(hyperlinkTarget)
+                        ? "Link this folder and its nested files into another loan. Parent folders must already exist in the destination."
+                        : "Make this file available in another loan without copying it."}
+                  </p>
                 </div>
               </div>
 
               <div data-copy-file-summary>
                 <div>
-                  <span>File</span>
-                  <strong title={hyperlinkTarget?.fileName || ""}>
-                    {hyperlinkTarget?.fileName || "—"}
+                  <span>
+                    {hyperlinkTargets.length > 1 ? "Items" : "Item"}
+                  </span>
+                  <strong
+                    title={
+                      hyperlinkTargets.length > 1
+                        ? hyperlinkTargets
+                            .map((item) => item.fileName)
+                            .join(", ")
+                        : hyperlinkTarget?.fileName || ""
+                    }
+                  >
+                    {hyperlinkTargets.length > 1
+                      ? `${hyperlinkTargets.length} selected (${hyperlinkTargets
+                          .slice(0, 2)
+                          .map((item) => item.fileName)
+                          .join(", ")}${
+                          hyperlinkTargets.length > 2 ? ", …" : ""
+                        })`
+                      : hyperlinkTarget?.fileName || "—"}
                   </strong>
                 </div>
                 <div>
@@ -7223,6 +10797,7 @@ const Loan = (props: ILoanProps) => {
                   value={selectedHyperlinkLoans}
                   options={hyperlinkLoanOptions}
                   optionLabel="fileName"
+                  dataKey="id"
                   placeholder={
                     hyperlinkLoanOptions.length
                       ? "Select loan numbers"
@@ -7235,6 +10810,10 @@ const Loan = (props: ILoanProps) => {
                   selectedItemsLabel="{0} loans selected"
                   showSelectAll
                   showClear
+                  appendTo={
+                    typeof document !== "undefined" ? document.body : undefined
+                  }
+                  panelStyle={{ zIndex: 1100000 }}
                   disabled={hyperlinkLoading || !hyperlinkLoanOptions.length}
                   itemTemplate={(loan: ILoanRecord) => (
                     <div className={styles.hyperlinkLoanOption}>
@@ -7282,36 +10861,60 @@ const Loan = (props: ILoanProps) => {
                 />
               </div>
             </div>
-          </Dialog>
-          {/* ── Copy To / Move To Dialog ── */}
-          <Dialog
-            visible={showCopyMoveDialog}
-            className={styles.copyMoveDialog}
-            style={{ width: "550px" }}
-            modal
-            draggable={false}
-            header={`${copyMoveOperation === "copy" ? "Copy" : "Move"} "${copyMoveTarget?.fileName}"`}
-            onHide={closeCopyMoveDialog}
-            showCloseIcon={false}
-            showHeader={false}
-            
-          >
+                  </div>
+                </div>
+              </PrimeReactProvider>,
+              document.body,
+            )}
+          {/* ── Copy To / Move To Dialog (portal — avoids white SP header/nav) ── */}
+          {showCopyMoveDialog &&
+            typeof document !== "undefined" &&
+            createPortal(
+              <PrimeReactProvider value={loanPrimePortalProps}>
+                <div
+                  className={styles.loanOverlay}
+                  role="presentation"
+                  onMouseDown={(e) => {
+                    if (isPrimeOverlayTarget(e.target)) return;
+                    if (e.target === e.currentTarget) closeCopyMoveDialog();
+                  }}
+                >
+                  <div
+                    className={`${styles.loanModal} ${styles.loanModalCopyMove}`}
+                    role="dialog"
+                    aria-modal="true"
+                    onMouseDown={(e) => e.stopPropagation()}
+                  >
              <h3 className="modelHeader">{`${copyMoveOperation === "copy" ? "Copy" : "Move"} to`}</h3>
 
             <div className={styles.copyMoveSource}>
               <span className={styles.copyMoveSourceLabel}>Source</span>
               <span className={styles.copyMoveSourceValue}>
-                <i
-                  className={`pi ${copyMoveTarget?.folderType === 1 ? "pi-folder" : "pi-file"} ${styles.copyMoveSourceIcon}`}
-                />
-                <strong>{copyMoveTarget?.fileName}</strong>
+                {copyMoveTargets.length > 1 ? (
+                  <>
+                    <i className={`pi pi-clone ${styles.copyMoveSourceIcon}`} />
+                    <strong>{copyMoveTargets.length} items selected</strong>
+                  </>
+                ) : (
+                  <>
+                    <i
+                      className={`pi ${
+                        copyMoveTargets[0]?.folderType === 1
+                          ? "pi-folder"
+                          : "pi-file"
+                      } ${styles.copyMoveSourceIcon}`}
+                    />
+                    <strong>{copyMoveTargets[0]?.fileName}</strong>
+                  </>
+                )}
               </span>
             </div>
 
             <p className={styles.copyMoveSectionLabel}>Destination folder</p>
             <p className={styles.copyMoveHint}>
-              Expand the first-level and second-level folders, then select a
-              folder below them.
+              Expand folders to load destinations. Select a loan subfolder
+              (Asset Management, Legal, Servicing, or deeper) as the
+              destination.
             </p>
 
             <div className={styles.copyMoveTreePanel}>
@@ -7329,7 +10932,7 @@ const Loan = (props: ILoanProps) => {
                   className={styles.copyMoveTree}
                   value={folderTree}
                   expandedKeys={copyMoveExpandedKeys}
-                  onToggle={(e: any) => setCopyMoveExpandedKeys(e.value)}
+                  onToggle={handleCopyMoveTreeToggle}
                   metaKeySelection={false}
                   nodeTemplate={copyMoveNodeTemplate}
                   onNodeClick={onCopyMoveNodeClick}
@@ -7354,7 +10957,15 @@ const Loan = (props: ILoanProps) => {
                 onClick={closeCopyMoveDialog}
               />
               <Button
-                label={copyMoveOperation === "copy" ? "Copy Here" : "Move Here"}
+                label={
+                  copyMoveTargets.length > 1
+                    ? copyMoveOperation === "copy"
+                      ? `Copy ${copyMoveTargets.length} Items`
+                      : `Move ${copyMoveTargets.length} Items`
+                    : copyMoveOperation === "copy"
+                      ? "Copy Here"
+                      : "Move Here"
+                }
                 icon={
                   copyMoveOperation === "copy"
                     ? "pi pi-copy"
@@ -7365,9 +10976,25 @@ const Loan = (props: ILoanProps) => {
                 onClick={executeCopyMove}
               />
             </div>
-          </Dialog>
+                  </div>
+                </div>
+              </PrimeReactProvider>,
+              document.body,
+            )}
           {/* ── Row action menu (single shared instance) ── */}
-          <Menu model={rowMenuItems} popup ref={menuRef} className={styles.newMenu} />
+          <Menu
+            model={rowMenuItems}
+            popup
+            ref={menuRef}
+            className={styles.newMenu}
+            onShow={() => {
+              rowActionMenuOpenRef.current = true;
+            }}
+            onHide={() => {
+              rowActionMenuOpenRef.current = false;
+              suppressRowMenuOutsideCloseRef.current = false;
+            }}
+          />
         </div>
       )}
     </>
