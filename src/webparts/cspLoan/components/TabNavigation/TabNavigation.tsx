@@ -43,15 +43,8 @@ const TabNavigation = (props: {
               aria-current={isActive ? "page" : undefined}
               onClick={() => props.onTabChange(tab.id)}
             >
-              <span className={styles.tabIconWrap} aria-hidden>
-                <i className={`pi ${tab.icon} ${styles.tabIcon}`} />
-              </span>
-              <span className={styles.tabCopy}>
-                <span className={styles.tabLabel}>{tab.label}</span>
-                {isActive && (
-                  <span className={styles.tabHint}>Currently viewing</span>
-                )}
-              </span>
+              <i className={`pi ${tab.icon} ${styles.tabIcon}`} aria-hidden />
+              <span className={styles.tabLabel}>{tab.label}</span>
             </button>
           );
         })}

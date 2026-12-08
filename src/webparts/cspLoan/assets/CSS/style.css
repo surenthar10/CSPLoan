@@ -169,8 +169,51 @@ p {
   border: none !important;
 }
 
+/* Shared PrimeReact modal mask (Loan dialogs) — never opaque white */
+:root {
+  --maskbg: rgba(0, 0, 0, 0.4);
+}
+
+.p-dialog-mask,
+.p-component-overlay,
+.p-dialog-mask.p-component-overlay,
+.p-dialog-mask.p-component-overlay-enter,
+.p-dialog-mask.p-component-overlay-enter-done,
+.p-dialog-mask.p-component-overlay-leave,
+.p-dialog-mask.p-component-overlay-leave-active {
+  background-color: rgba(0, 0, 0, 0.4) !important;
+  background: rgba(0, 0, 0, 0.4) !important;
+  animation: none !important;
+  opacity: 1 !important;
+}
+
+.p-dialog-mask.p-component-overlay {
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100vw !important;
+  height: 100vh !important;
+}
+
+/* Toasts must sit above custom portal overlays (1000000) and dropdown panels (1100000). */
 .p-toast {
-  z-index: 9999 !important;
+  z-index: 1200000 !important;
+}
+
+.p-toast .p-toast-message {
+  position: relative;
+  z-index: 1200001 !important;
+}
+
+/* Dropdown/multiselect panels must render above custom portal overlays (1000000) */
+.p-multiselect-panel,
+.p-dropdown-panel,
+.p-autocomplete-panel,
+.p-treeselect-panel,
+.p-overlaypanel,
+.p-datepicker,
+.p-connected-overlay,
+.p-menu.p-menu-overlay {
+  z-index: 1100000 !important;
 }
 
 .p-multiselect {
@@ -286,3 +329,7 @@ p {
   margin: 0px !important;
   border-radius: 0px !important;
 } */
+
+[data-automation-id="contentScrollRegion"]{
+  overflow: hidden !important
+}

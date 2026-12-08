@@ -3,14 +3,14 @@ import * as React from "react";
 import {
   useCallback,
   useEffect,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
+import { createPortal } from "react-dom";
 import { sp } from "@pnp/sp/presets/all";
 import { Button } from "primereact/button";
-import { Dropdown } from "primereact/dropdown";
+import { InputText } from "primereact/inputtext";
 import { Tree, TreeSelectionEvent } from "primereact/tree";
 import { TreeNode } from "primereact/treenode";
 import { OverlayPanel } from "primereact/overlaypanel";
@@ -128,30 +128,8 @@ const getDuplicateSamePathFileIds = (files: IUploadFileItem[]): string[] => {
   return duplicateIds;
 };
 
-const isPathInsideFolder = (path: string, folderPath: string): boolean => {
-  const normalizedPath = normalizeSharePointPath(path).toLowerCase();
-  const normalizedFolder = normalizeSharePointPath(folderPath).toLowerCase();
-  return (
-    normalizedPath === normalizedFolder ||
-    normalizedPath.startsWith(`${normalizedFolder}/`)
-  );
-};
-
 const shouldSkipFolderName = (name: string): boolean =>
   name === "Forms" || name.startsWith("_");
-
-const isValidFolderPath = (
-  folderPath: string,
-  loanRootPath: string,
-): boolean => {
-  const relative = folderPath
-    .slice(normalizeSharePointPath(loanRootPath).length)
-    .replace(/^\//, "");
-  if (!relative) return true;
-  return relative
-    .split("/")
-    .every((segment) => segment && !shouldSkipFolderName(segment));
-};
 
 const buildFolderPathDisplayLabel = (
   loanName: string,
@@ -164,6 +142,165 @@ const buildFolderPathDisplayLabel = (
 const normalizeTextForMatching = (value: string): string =>
   value.toLowerCase().replace(/[^a-z0-9]/g, "");
 
+const escapeRegExp = (value: string): string =>
+  value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+// Treat space, hyphen, and underscore as equivalent separators when parsing loan#.
+const FILE_NAME_SEPARATOR_PATTERN = /[\s_-]+/;
+
+const parseLoanNumberFromFileName = (
+  fileName: string,
+  loanFolders: ILoanFolder[],
+): string => {
+  const stem = fileName.replace(/\.[^/.]+$/, "").trim();
+  if (!stem || !loanFolders.length) return "";
+
+  // Match longest loan folder name first so names with "_" (e.g. 01_TEST) work.
+  // Accept space, hyphen, or underscore after the loan number.
+  const loanNumbers = loanFolders
+    .map((folder) => folder.name)
+    .filter(Boolean)
+    .sort((left, right) => right.length - left.length);
+
+  for (const loanNumber of loanNumbers) {
+    const escapedLoan = escapeRegExp(loanNumber);
+    const prefixPattern = new RegExp(
+      `^${escapedLoan}(?:${FILE_NAME_SEPARATOR_PATTERN.source}|$)`,
+      "i",
+    );
+    if (prefixPattern.test(stem)) {
+      return loanNumber;
+    }
+  }
+
+  // Fallback: normalized compare (ignores separator characters).
+  const normalizedStem = normalizeTextForMatching(stem);
+  for (const loanNumber of loanNumbers) {
+    const normalizedLoan = normalizeTextForMatching(loanNumber);
+    if (!normalizedLoan) continue;
+
+    if (normalizedStem === normalizedLoan) {
+      return loanNumber;
+    }
+
+    if (normalizedStem.startsWith(normalizedLoan)) {
+      const remainder = stem.slice(loanNumber.length);
+      // Require a real separator (or end) after the loan prefix in the original name.
+      if (!remainder || FILE_NAME_SEPARATOR_PATTERN.test(remainder[0] || "")) {
+        return loanNumber;
+      }
+      // e.g. "3005801Appraisal.pdf" — allow letter/digit glued after loan#.
+      if (/^[A-Za-z0-9]/.test(remainder)) {
+        return loanNumber;
+      }
+    }
+  }
+
+  return "";
+};
+
+// Read loan# from file name even if it is not in SharePoint yet (for error messages).
+const extractLoanNumberCandidateFromFileName = (fileName: string): string => {
+  const stem = fileName.replace(/\.[^/.]+$/, "").trim();
+  if (!stem) return "";
+
+  const separatorMatch = stem.match(/^([A-Za-z0-9]+)(?:[\s_-]+|$)/);
+  return separatorMatch?.[1] || "";
+};
+
+const buildPathOptionsForLoan = (
+  loanFolder: ILoanFolder,
+  relativePaths: string[],
+): IPathOption[] => {
+  const loanRootPath = normalizeSharePointPath(loanFolder.fileRef);
+  const options: IPathOption[] = [
+    {
+      key: loanRootPath,
+      label: loanFolder.name,
+      loanNumber: loanFolder.name,
+      folderPath: loanRootPath,
+      sponsorId: loanFolder.sponsorId ?? null,
+    },
+  ];
+
+  for (const relativePath of relativePaths) {
+    const folderPath = normalizeSharePointPath(
+      `${loanRootPath}/${relativePath}`,
+    );
+    options.push({
+      key: folderPath,
+      label: buildFolderPathDisplayLabel(loanFolder.name, relativePath),
+      loanNumber: loanFolder.name,
+      folderPath,
+      sponsorId: loanFolder.sponsorId ?? null,
+    });
+  }
+
+  return options;
+};
+
+const findLoanFolderForPath = (
+  folderPath: string,
+  loanFolders: ILoanFolder[],
+): ILoanFolder | undefined => {
+  const normalized = normalizeSharePointPath(folderPath);
+  if (!normalized) return undefined;
+
+  return loanFolders
+    .filter(
+      (loan) =>
+        areSharePointPathsEqual(normalized, loan.fileRef) ||
+        normalized.startsWith(`${normalizeSharePointPath(loan.fileRef)}/`),
+    )
+    .sort(
+      (left, right) =>
+        normalizeSharePointPath(right.fileRef).length -
+        normalizeSharePointPath(left.fileRef).length,
+    )[0];
+};
+
+const resolvePathOption = (
+  pathKey: string,
+  loanFolders: ILoanFolder[],
+  relativePaths: string[] = [],
+): IPathOption | undefined => {
+  if (!pathKey) return undefined;
+  const loan = findLoanFolderForPath(pathKey, loanFolders);
+  if (!loan) return undefined;
+
+  const loanRootPath = normalizeSharePointPath(loan.fileRef);
+  const normalizedKey = normalizeSharePointPath(pathKey);
+
+  if (areSharePointPathsEqual(normalizedKey, loanRootPath)) {
+    return {
+      key: loanRootPath,
+      label: loan.name,
+      loanNumber: loan.name,
+      folderPath: loanRootPath,
+      sponsorId: loan.sponsorId ?? null,
+    };
+  }
+
+  if (relativePaths.length) {
+    const fromTemplate = buildPathOptionsForLoan(loan, relativePaths).find(
+      (option) => areSharePointPathsEqual(option.key, normalizedKey),
+    );
+    if (fromTemplate) return fromTemplate;
+  }
+
+  const relativePath = normalizedKey
+    .slice(loanRootPath.length)
+    .replace(/^\//, "");
+
+  return {
+    key: normalizedKey,
+    label: buildFolderPathDisplayLabel(loan.name, relativePath),
+    loanNumber: loan.name,
+    folderPath: normalizedKey,
+    sponsorId: loan.sponsorId ?? null,
+  };
+};
+
 // Retry short-lived SharePoint failures once before showing an error.
 const withSharePointRetry = async <T,>(
   operation: () => Promise<T>,
@@ -174,6 +311,99 @@ const withSharePointRetry = async <T,>(
     await new Promise((resolve) => setTimeout(resolve, 500));
     return operation();
   }
+};
+
+// Different Path base list: SharePoint loan folders only.
+const buildLoanRootDropdownOptions = (
+  loanFolders: ILoanFolder[],
+): { label: string; value: string }[] =>
+  loanFolders.map((loan) => ({
+    label: loan.name,
+    value: normalizeSharePointPath(loan.fileRef),
+  }));
+
+// Load only folders that actually exist under one loan in SharePoint (no generated paths).
+const loadSharePointSubfolderOptionsForLoan = async (
+  loan: ILoanFolder,
+): Promise<{ label: string; value: string }[]> => {
+  const list = sp.web.lists.getByTitle(listNames.loan);
+  const loanRootPath = normalizeSharePointPath(loan.fileRef);
+  const discovered: { folderPath: string; name: string }[] = [];
+  const queue: string[] = [loanRootPath];
+  const visited = new Set<string>([loanRootPath.toLowerCase()]);
+
+  while (queue.length) {
+    const parentPath = queue.shift()!;
+    let pagingToken: string | undefined;
+
+    do {
+      const response: any = await withSharePointRetry(() =>
+        list.renderListDataAsStream({
+          ViewXml: `
+            <View Scope="DefaultValue">
+              <Query>
+                <Where>
+                  <Eq>
+                    <FieldRef Name="FSObjType" />
+                    <Value Type="Integer">1</Value>
+                  </Eq>
+                </Where>
+                <OrderBy>
+                  <FieldRef Name="FileLeafRef" Ascending="TRUE" />
+                </OrderBy>
+              </Query>
+              <ViewFields>
+                <FieldRef Name="FileRef" />
+                <FieldRef Name="FileLeafRef" />
+              </ViewFields>
+              <RowLimit Paged="TRUE">500</RowLimit>
+            </View>
+          `,
+          FolderServerRelativeUrl: parentPath,
+          Paging: pagingToken,
+        }),
+      );
+
+      for (const row of response.Row || []) {
+        const folderPath = normalizeSharePointPath(String(row.FileRef || ""));
+        const name = String(row.FileLeafRef || "").trim();
+        const pathKey = folderPath.toLowerCase();
+
+        if (
+          !folderPath ||
+          !name ||
+          shouldSkipFolderName(name) ||
+          visited.has(pathKey) ||
+          areSharePointPathsEqual(folderPath, loanRootPath) ||
+          !folderPath.startsWith(`${loanRootPath}/`)
+        ) {
+          continue;
+        }
+
+        visited.add(pathKey);
+        discovered.push({ folderPath, name });
+        queue.push(folderPath);
+      }
+
+      pagingToken = response.NextHref
+        ? response.NextHref.split("?")[1]
+        : undefined;
+    } while (pagingToken);
+  }
+
+  return discovered
+    .map((folder) => {
+      const relativePath = folder.folderPath
+        .slice(loanRootPath.length)
+        .replace(/^\//, "");
+      return {
+        label: buildFolderPathDisplayLabel(loan.name, relativePath),
+        value: folder.folderPath,
+      };
+    })
+    .sort((left, right) =>
+      left.label.localeCompare(right.label, undefined, { sensitivity: "base" }),
+    );
 };
 
 // Resolve the automatic tag category from the selected destination path.
@@ -190,170 +420,24 @@ const determineTagCategoryFromFolderPath = (
   return null;
 };
 
-// Build all valid folder paths for a loan from one recursive list result.
-const buildFolderPathOptionsForLoan = (
-  loanFolder: ILoanFolder,
-  folderRows: any[],
-): IPathOption[] => {
-  const loanRootPath = normalizeSharePointPath(loanFolder.fileRef);
-  const folderPathOptions: IPathOption[] = [
-    {
-      key: loanRootPath,
-      label: loanFolder.name,
-      loanNumber: loanFolder.name,
-      folderPath: loanRootPath,
-      sponsorId: loanFolder.sponsorId ?? null,
-    },
-  ];
+// Flatten universal folder structure into relative paths for path options.
+const flattenFolderStructureRelativePaths = (
+  nodes: IFolderStructureNode[],
+  parentPath = "",
+): string[] => {
+  const paths: string[] = [];
 
-  const visitedFolderPaths = new Set<string>([loanRootPath.toLowerCase()]);
-
-  for (const folderRow of folderRows) {
-    const folderPath = normalizeSharePointPath(folderRow.FileRef || "");
-    const folderName = folderRow.FileLeafRef || "";
-    const normalizedFolderPath = folderPath.toLowerCase();
-
-    if (!folderPath || visitedFolderPaths.has(normalizedFolderPath)) continue;
-    if (shouldSkipFolderName(folderName)) continue;
-    if (!isValidFolderPath(folderPath, loanRootPath)) continue;
-    if (!isPathInsideFolder(folderPath, loanRootPath)) continue;
-
-    const relativeFolderPath = folderPath
-      .slice(loanRootPath.length)
-      .replace(/^\//, "");
-
-    visitedFolderPaths.add(normalizedFolderPath);
-    folderPathOptions.push({
-      key: folderPath,
-      label: buildFolderPathDisplayLabel(
-        loanFolder.name,
-        relativeFolderPath,
-      ),
-      loanNumber: loanFolder.name,
-      folderPath,
-      sponsorId: loanFolder.sponsorId ?? null,
-    });
-  }
-
-  return folderPathOptions;
-};
-
-// Merge and sort folder path options across loans.
-const loadFolderPathOptionsFromSharePoint = async (
-  loanFolders: ILoanFolder[],
-): Promise<IPathOption[]> => {
-  if (!loanFolders.length) return [];
-
-  const loanDocumentLibrary = sp.web.lists.getByTitle(listNames.loan);
-  const libraryRootFolder = await loanDocumentLibrary.rootFolder();
-  const folderRows: any[] = [];
-  let pagingToken: string | undefined;
-
-  do {
-    const folderPageResponse: any =
-      await loanDocumentLibrary.renderListDataAsStream({
-      ViewXml: `
-        <View Scope="RecursiveAll">
-          <Query>
-            <Where>
-              <Eq>
-                <FieldRef Name="FSObjType" />
-                <Value Type="Integer">1</Value>
-              </Eq>
-            </Where>
-            <OrderBy>
-              <FieldRef Name="FileRef" Ascending="TRUE" />
-            </OrderBy>
-          </Query>
-          <ViewFields>
-            <FieldRef Name="FileRef" />
-            <FieldRef Name="FileLeafRef" />
-          </ViewFields>
-          <RowLimit Paged="TRUE">2000</RowLimit>
-        </View>
-      `,
-      FolderServerRelativeUrl: libraryRootFolder.ServerRelativeUrl,
-      Paging: pagingToken,
-    });
-
-    folderRows.push(...(folderPageResponse.Row || []));
-    pagingToken = folderPageResponse.NextHref
-      ? folderPageResponse.NextHref.split("?")[1]
-      : undefined;
-  } while (pagingToken);
-
-  const folderOptionsByLoan = loanFolders.map((loanFolder) =>
-    buildFolderPathOptionsForLoan(loanFolder, folderRows),
-  );
-
-  const mergedFolderPathOptions: IPathOption[] = [];
-  for (const loanFolderOptions of folderOptionsByLoan) {
-    mergedFolderPathOptions.push(...loanFolderOptions);
-  }
-
-  return mergedFolderPathOptions.sort((a: IPathOption, b: IPathOption) =>
-    a.label.localeCompare(b.label, undefined, { sensitivity: "base" }),
-  );
-};
-
-// Suggest a best-matching folder path from file name.
-const suggestFolderPathFromFileName = (
-  fileName: string,
-  pathOptions: IPathOption[],
-): string => {
-  const stem = fileName.replace(/\.[^/.]+$/, "");
-  const normalizedStem = normalizeTextForMatching(stem);
-  const fileLoanPrefix = stem.match(/^\s*([a-z0-9]+)/i)?.[1] || "";
-  const normalizedPrefix = normalizeTextForMatching(fileLoanPrefix);
-
-  const loanNumbers = Array.from(
-    new Set(pathOptions.map((option) => option.loanNumber.trim())),
-  ).sort((a, b) => b.length - a.length);
-  const loanNumber = loanNumbers.find((candidate) => {
-    const normalizedLoan = normalizeTextForMatching(candidate);
-    return (
-      normalizedStem.startsWith(normalizedLoan) ||
-      (!!normalizedPrefix &&
-        (normalizedLoan === normalizedPrefix ||
-          normalizedLoan.startsWith(normalizedPrefix) ||
-          normalizedLoan.includes(normalizedPrefix)))
-    );
-  });
-  if (!loanNumber) return "";
-
-  const normalizedLoan = normalizeTextForMatching(loanNumber);
-  const loanOptions = pathOptions.filter(
-    (option) => normalizeTextForMatching(option.loanNumber) === normalizedLoan,
-  );
-  if (!loanOptions.length) return "";
-
-  const rootOption = loanOptions.reduce((shortest, option) =>
-    option.folderPath.length < shortest.folderPath.length ? option : shortest,
-  );
-  const loanPosition = normalizedStem.indexOf(normalizedLoan);
-  const filePathHint =
-    loanPosition >= 0
-      ? normalizedStem.slice(loanPosition + normalizedLoan.length)
-      : normalizedStem.slice(normalizedPrefix.length);
-  let bestKey = rootOption.key;
-  let bestScore = 0;
-
-  for (const option of loanOptions) {
-    const relativePath = normalizeSharePointPath(option.folderPath)
-      .slice(normalizeSharePointPath(rootOption.folderPath).length)
-      .replace(/^\//, "");
-    const optionHint = normalizeTextForMatching(relativePath);
-    if (
-      optionHint &&
-      filePathHint.includes(optionHint) &&
-      optionHint.length > bestScore
-    ) {
-      bestScore = optionHint.length;
-      bestKey = option.key;
+  for (const node of nodes) {
+    const relativePath = parentPath ? `${parentPath}/${node.name}` : node.name;
+    paths.push(relativePath);
+    if (node.children?.length) {
+      paths.push(
+        ...flattenFolderStructureRelativePaths(node.children, relativePath),
+      );
     }
   }
 
-  return bestKey;
+  return paths;
 };
 
 // Format a readable label for a server-relative folder path.
@@ -1161,6 +1245,7 @@ const TaxonomyTagPicker = ({
         ref={overlayRef}
         className={styles.taxonomyOverlay}
         dismissable={false}
+        appendTo={typeof document !== "undefined" ? document.body : undefined}
         onHide={() => setOverlayVisible(false)}
       >
         <div className={styles.taxonomyOverlayTitle}>
@@ -1209,177 +1294,254 @@ interface IPathDropdownOption {
   value: string;
 }
 
-const renderPathDropdownValue = (
-  selectedOption: IPathDropdownOption | null | undefined,
-): React.ReactNode => {
-  if (!selectedOption) {
-    return (
-      <span className={styles.pathDropdownPlaceholder}>Select folder path</span>
-    );
-  }
-
-  return (
-    <span className={styles.pathDropdownValue} title={selectedOption.label}>
-      {selectedOption.label}
-    </span>
-  );
-};
-
-const renderPathDropdownItem = (option: IPathDropdownOption): React.ReactNode => (
-  <span className={styles.pathDropdownItem} title={option.label}>
-    {option.label}
-  </span>
-);
-
 interface IUploadPathDropdownProps {
   value: string;
   options: IPathDropdownOption[];
+  loanRootValues?: string[];
+  loadedLoanRootValues?: string[];
   hasError: boolean;
   disabled: boolean;
+  loadingSubfolders?: boolean;
   onChange: (pathKey: string) => void;
+  onSearchChange?: (searchText: string) => void;
+  onOpen?: (currentValue: string) => void;
+  onRequestLoanSubfolders?: (loanRootPath: string) => void;
 }
 
 const UploadPathDropdown = ({
   value,
   options,
+  loanRootValues = [],
+  loadedLoanRootValues = [],
   hasError,
   disabled,
+  loadingSubfolders = false,
   onChange,
+  onSearchChange,
+  onOpen,
+  onRequestLoanSubfolders,
 }: IUploadPathDropdownProps): React.ReactElement => {
   const wrapRef = useRef<HTMLDivElement>(null);
-  const [isPanelOpen, setIsPanelOpen] = useState(false);
-  const [panelStyle, setPanelStyle] = useState<React.CSSProperties>({
-    visibility: "hidden",
-    opacity: 0,
-  });
+  const panelRef = useRef<HTMLDivElement>(null);
+  const requestedLoanRootsRef = useRef<Set<string>>(new Set());
+  const [isOpen, setIsOpen] = useState(false);
+  const [filterText, setFilterText] = useState("");
+  const [panelStyle, setPanelStyle] = useState<React.CSSProperties>({});
 
-  const getTriggerElement = useCallback((): HTMLElement | null => {
-    return (
-      (wrapRef.current?.querySelector(".p-dropdown") as HTMLElement | null) ||
-      wrapRef.current
-    );
-  }, []);
-
-  const buildPanelLayout = useCallback((): React.CSSProperties | null => {
-    const trigger = getTriggerElement();
-    if (!trigger) {
-      return null;
-    }
-
-    const rect = trigger.getBoundingClientRect();
-    const width = Math.round(rect.width);
-
-    return {
-      boxSizing: "border-box",
-      width: `${width}px`,
-      maxWidth: `${width}px`,
-      minWidth: `${width}px`,
-      transform: "none",
-      margin: 0,
-      position: "fixed",
-      left: "auto",
-      right: `${Math.round(window.innerWidth - rect.right)}px`,
-      top: `${Math.round(rect.bottom + 4)}px`,
-      visibility: "visible",
-      opacity: 1,
-    };
-  }, [getTriggerElement]);
-
-  const applyPanelLayoutToDom = useCallback(
-    (visible: boolean): void => {
-      const layout = buildPanelLayout();
-      const panel = document.querySelector(
-        `.${styles.pathDropdownPanel}`,
-      ) as HTMLElement | null;
-
-      if (!layout || !panel) {
-        return;
-      }
-
-      Object.assign(panel.style, layout);
-      panel.style.visibility = visible ? "visible" : "hidden";
-      panel.style.opacity = visible ? "1" : "0";
-      panel.classList.toggle(styles.pathDropdownPanelReady, visible);
-    },
-    [buildPanelLayout],
+  const loanRootSet = useMemo(
+    () => new Set(loanRootValues.map((path) => normalizeSharePointPath(path))),
+    [loanRootValues],
   );
 
-  useLayoutEffect(() => {
-    if (!isPanelOpen) {
+  const loadedLoanRootSet = useMemo(
+    () =>
+      new Set(loadedLoanRootValues.map((path) => normalizeSharePointPath(path))),
+    [loadedLoanRootValues],
+  );
+
+  const selectedOption = useMemo(
+    () => options.find((option) => option.value === value) || null,
+    [options, value],
+  );
+
+  const filteredOptions = useMemo(() => {
+    const query = filterText.trim().toLowerCase();
+    if (!query) {
+      return options;
+    }
+    return options.filter((option) =>
+      option.label.toLowerCase().includes(query),
+    );
+  }, [options, filterText]);
+
+  const updatePanelPosition = useCallback((): void => {
+    const trigger = wrapRef.current;
+    if (!trigger) return;
+    const rect = trigger.getBoundingClientRect();
+    setPanelStyle({
+      position: "fixed",
+      top: `${Math.round(rect.bottom + 4)}px`,
+      left: `${Math.round(rect.left)}px`,
+      width: `${Math.round(rect.width)}px`,
+      zIndex: 1300,
+    });
+  }, []);
+
+  const closePanel = useCallback((): void => {
+    setIsOpen(false);
+    setFilterText("");
+    onSearchChange?.("");
+  }, [onSearchChange]);
+
+  const openPanel = useCallback((): void => {
+    if (disabled) return;
+    updatePanelPosition();
+    setIsOpen(true);
+    onOpen?.(value);
+  }, [disabled, updatePanelPosition, onOpen, value]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+
+    const onDocumentMouseDown = (event: MouseEvent): void => {
+      const target = event.target as Node | null;
+      if (
+        wrapRef.current?.contains(target) ||
+        panelRef.current?.contains(target)
+      ) {
+        return;
+      }
+      closePanel();
+    };
+
+    const onWindowChange = (): void => updatePanelPosition();
+
+    document.addEventListener("mousedown", onDocumentMouseDown);
+    window.addEventListener("resize", onWindowChange);
+    window.addEventListener("scroll", onWindowChange, true);
+    return () => {
+      document.removeEventListener("mousedown", onDocumentMouseDown);
+      window.removeEventListener("resize", onWindowChange);
+      window.removeEventListener("scroll", onWindowChange, true);
+    };
+  }, [isOpen, closePanel, updatePanelPosition]);
+
+  const handleFilterChange = (nextFilter: string): void => {
+    setFilterText(nextFilter);
+    onSearchChange?.(nextFilter);
+  };
+
+  const handleSelect = (pathKey: string): void => {
+    const normalized = normalizeSharePointPath(pathKey);
+    const isLoanRoot = loanRootSet.has(normalized);
+    const loanLabel =
+      options.find((option) => option.value === normalized)?.label || "";
+    const alreadyLoaded = loadedLoanRootSet.has(normalized);
+
+    // First click on a loan# loads real SharePoint subfolders and keeps panel open.
+    if (
+      isLoanRoot &&
+      !alreadyLoaded &&
+      !requestedLoanRootsRef.current.has(normalized)
+    ) {
+      requestedLoanRootsRef.current.add(normalized);
+      setFilterText(loanLabel);
+      onRequestLoanSubfolders?.(normalized);
+      onSearchChange?.(loanLabel);
       return;
     }
 
-    const layout = buildPanelLayout();
-    if (layout) {
-      setPanelStyle(layout);
-    }
-
-    applyPanelLayoutToDom(true);
-  }, [isPanelOpen, applyPanelLayoutToDom, buildPanelLayout]);
-
-  const handlePointerDown = (): void => {
-    const layout = buildPanelLayout();
-    if (layout) {
-      setPanelStyle({
-        ...layout,
-        visibility: "hidden",
-        opacity: 0,
-      });
-    }
-  };
-
-  const handleShow = (): void => {
-    const layout = buildPanelLayout();
-    if (layout) {
-      setPanelStyle(layout);
-    }
-    applyPanelLayoutToDom(true);
-    setIsPanelOpen(true);
-  };
-
-  const handleHide = (): void => {
-    setIsPanelOpen(false);
-    setPanelStyle({
-      visibility: "hidden",
-      opacity: 0,
-    });
-
-    const panel = document.querySelector(
-      `.${styles.pathDropdownPanel}`,
-    ) as HTMLElement | null;
-    panel?.classList.remove(styles.pathDropdownPanelReady);
+    onChange(pathKey);
+    closePanel();
   };
 
   return (
-    <div
-      ref={wrapRef}
-      className={styles.pathDropdownWrap}
-      onPointerDown={handlePointerDown}
-    >
-      <Dropdown
-        value={value}
-        options={options}
-        optionLabel="label"
-        optionValue="value"
-        onChange={(e) => onChange(String(e.value || ""))}
-        placeholder={
-          options.length ? "Select folder path" : "No folders available"
-        }
-        className={`${styles.pathDropdown} ${
+    <div ref={wrapRef} className={styles.pathDropdownWrap}>
+      <button
+        type="button"
+        className={`${styles.pathDropdownTrigger} ${
           hasError ? styles.pathDropdownError : ""
-        }`}
-        panelClassName={styles.pathDropdownPanel}
-        panelStyle={panelStyle}
-        valueTemplate={renderPathDropdownValue}
-        itemTemplate={renderPathDropdownItem}
-        onShow={handleShow}
-        onHide={handleHide}
-        filter
-        filterPlaceholder="Search path..."
-        scrollHeight="240px"
-        appendTo={document.body}
+        } ${isOpen ? styles.pathDropdownTriggerOpen : ""}`}
         disabled={disabled || !options.length}
-      />
+        aria-haspopup="listbox"
+        aria-expanded={isOpen}
+        onClick={() => (isOpen ? closePanel() : openPanel())}
+      >
+        <span
+          className={
+            selectedOption
+              ? styles.pathDropdownValue
+              : styles.pathDropdownPlaceholder
+          }
+          title={selectedOption?.label}
+        >
+          {selectedOption?.label || "Select folder path"}
+        </span>
+        <i className={`pi ${isOpen ? "pi-chevron-up" : "pi-chevron-down"}`} />
+      </button>
+
+      {isOpen &&
+        createPortal(
+          <div
+            ref={panelRef}
+            className={styles.pathDropdownPanel}
+            style={panelStyle}
+            role="listbox"
+          >
+            <div className={styles.pathDropdownSearch}>
+              <i className="pi pi-search" />
+              <InputText
+                value={filterText}
+                placeholder="Search path..."
+                className={styles.pathDropdownSearchInput}
+                autoFocus
+                onChange={(event) =>
+                  handleFilterChange(String(event.target.value || ""))
+                }
+                onKeyDown={(event) => {
+                  if (event.key === "Escape") {
+                    event.preventDefault();
+                    closePanel();
+                  }
+                }}
+              />
+              {!!filterText && (
+                <button
+                  type="button"
+                  className={styles.pathDropdownSearchClear}
+                  aria-label="Clear search"
+                  onClick={() => handleFilterChange("")}
+                >
+                  <i className="pi pi-times" />
+                </button>
+              )}
+            </div>
+
+            <div className={styles.pathDropdownList}>
+              {loadingSubfolders && (
+                <div className={styles.pathDropdownStatus}>
+                  <i className="pi pi-spin pi-spinner" />
+                  Loading SharePoint folders...
+                </div>
+              )}
+              {!filteredOptions.length && !loadingSubfolders && (
+                <div className={styles.pathDropdownStatus}>
+                  {filterText.trim()
+                    ? "No matching paths"
+                    : "No folders available"}
+                </div>
+              )}
+              {filteredOptions.map((option) => {
+                const isSelected = option.value === value;
+                const isLoanRoot = loanRootSet.has(
+                  normalizeSharePointPath(option.value),
+                );
+                return (
+                  <button
+                    key={option.value}
+                    type="button"
+                    className={`${styles.pathDropdownOption} ${
+                      isSelected ? styles.pathDropdownOptionSelected : ""
+                    }`}
+                    title={option.label}
+                    onClick={() => handleSelect(option.value)}
+                  >
+                    <span className={styles.pathDropdownItem}>
+                      {option.label}
+                      {isLoanRoot &&
+                      !loadedLoanRootSet.has(
+                        normalizeSharePointPath(option.value),
+                      )
+                        ? "  ›"
+                        : ""}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>,
+          document.body,
+        )}
     </div>
   );
 };
@@ -1404,17 +1566,17 @@ const PATH_MODE_OPTIONS: {
 }[] = [
   {
     value: "same",
-    title: "Same Path",
+    title: "Multiple Loans, Same Path",
     description:
-      "Upload multiple files to the same folder structure. Loan number is read from each file name.",
-    example: "*/Asset Management/Underwriting",
+      "Upload multiple files to same sub folder within their respective loan# folders. Loan number is read from each file name.",
+    example: "[Loan#]/Asset Management/Inspections + Enviro Reports",
     icon: "pi pi-copy",
   },
   {
     value: "different",
     title: "Different Path",
     description:
-      "Map each file to its own destination folder. Paths are auto-suggested from file names.",
+      "Specify a destination for each file",
     example: "Per-file folder mapping",
     icon: "pi pi-sitemap",
   },
@@ -1484,44 +1646,6 @@ const SamePathFolderNodeTemplate = ({
   </span>
 );
 
-const buildSamePathPrefixedFileName = (
-  loanNumber: string,
-  fileName: string,
-): string => {
-  const prefix = `${loanNumber}_`;
-  return fileName.startsWith(prefix) ? fileName : `${prefix}${fileName}`;
-};
-
-const parseLoanNumberFromFileName = (
-  fileName: string,
-  loanFolders: ILoanFolder[],
-): string => {
-  const stem = fileName.replace(/\.[^/.]+$/, "");
-  const underscoreMatch = stem.match(/^([a-z0-9]+)_/i);
-  if (underscoreMatch) {
-    const candidate = underscoreMatch[1];
-    const matched = loanFolders.find(
-      (folder) =>
-        normalizeTextForMatching(folder.name) ===
-        normalizeTextForMatching(candidate),
-    );
-    if (matched) return matched.name;
-  }
-
-  const normalizedStem = normalizeTextForMatching(stem);
-  const loanNumbers = loanFolders
-    .map((folder) => folder.name)
-    .sort((left, right) => right.length - left.length);
-
-  for (const loanNumber of loanNumbers) {
-    if (normalizedStem.startsWith(normalizeTextForMatching(loanNumber))) {
-      return loanNumber;
-    }
-  }
-
-  return "";
-};
-
 const formatSamePathDisplayLabel = (
   loanNumber: string,
   structureRelativePath: string,
@@ -1548,6 +1672,7 @@ const formatSamePathFromFolderPath = (
 };
 
 type SamePathFileIssue =
+  | "loan_not_in_backend"
   | "missing_loan_number"
   | "missing_folder_selection"
   | "unresolved_path"
@@ -1564,7 +1689,10 @@ const getSamePathFileIssue = (
   }
 
   const loanNumber = parseLoanNumberFromFileName(item.file.name, loanFolders);
-  if (!loanNumber) return "missing_loan_number";
+  if (!loanNumber) {
+    const candidate = extractLoanNumberCandidateFromFileName(item.file.name);
+    return candidate ? "loan_not_in_backend" : "missing_loan_number";
+  }
   if (!samePathFolderKey) return "missing_folder_selection";
   if (!item.folderPath) return "unresolved_path";
   return null;
@@ -1576,20 +1704,30 @@ const getSamePathFileIssueMessage = (
   samePathFolderKey: string,
   folderPath = "",
   loanFolders: ILoanFolder[] = [],
+  fileName = "",
 ): string => {
+  const candidate =
+    loanNumber || extractLoanNumberCandidateFromFileName(fileName);
+
   switch (issue) {
+    case "loan_not_in_backend":
+      return candidate
+        ? `Loan number "${candidate}" does not exist in SharePoint. Please use a loan number from the library.`
+        : "Loan number from the file name does not exist in SharePoint.";
     case "missing_loan_number":
-      return "File name must use format: {loanNumber}_{fileName} (e.g. 3000101_Appraisal.pdf)";
+      return "File name must start with a loan number, then a space, hyphen, or underscore (e.g. 3000101_Appraisal.pdf).";
     case "missing_folder_selection":
       return "Select a folder path from the folder structure (e.g. Asset Management → Underwriting).";
     case "unresolved_path":
-      return loanNumber && samePathFolderKey
-        ? `Folder path not found: ${formatSamePathDisplayLabel(loanNumber, samePathFolderKey)}. Verify the loan folder exists in SharePoint.`
+      return candidate && samePathFolderKey
+        ? `Could not resolve path for loan ${candidate}. Verify the loan folder exists in SharePoint.`
         : "Could not resolve folder path for this file.";
     case "folder_not_in_sharepoint":
-      return folderPath
-        ? `Folder does not exist: ${formatSamePathFromFolderPath(folderPath, loanFolders)}. This path is not in the SharePoint library. Please create the folder and try again.`
-        : "Folder does not exist. This path is not in the SharePoint library. Please create the folder and try again.";
+      return candidate && samePathFolderKey
+        ? `Subfolder does not exist under loan ${candidate}: ${formatSamePathDisplayLabel(candidate, samePathFolderKey)}. Create this folder in SharePoint and try again.`
+        : folderPath
+          ? `Subfolder does not exist: ${formatSamePathFromFolderPath(folderPath, loanFolders)}. Create this folder in SharePoint and try again.`
+          : "Selected subfolder does not exist under this loan number in SharePoint. Please create the folder and try again.";
     default:
       return "Folder path could not be resolved.";
   }
@@ -1599,13 +1737,33 @@ const resolveSamePathDestination = (
   loanNumber: string,
   structureRelativePath: string,
   folders: ILoanFolder[],
+  relativePaths: string[] = [],
 ): { folderPath: string; pathKey: string; sponsorId: number | null } | null => {
   const loanFolder = folders.find((folder) => folder.name === loanNumber);
   if (!loanFolder || !structureRelativePath) return null;
 
-  const folderPath = normalizeSharePointPath(
+  const exactFolderPath = normalizeSharePointPath(
     `${loanFolder.fileRef}/${structureRelativePath}`,
   );
+  const targetHint = normalizeTextForMatching(structureRelativePath);
+  const loanRootPath = normalizeSharePointPath(loanFolder.fileRef);
+  const loanPathOptions = buildPathOptionsForLoan(loanFolder, relativePaths);
+
+  const matchedOption =
+    loanPathOptions.find((option) =>
+      areSharePointPathsEqual(option.folderPath, exactFolderPath),
+    ) ||
+    loanPathOptions.find((option) => {
+      const relativePath = normalizeSharePointPath(option.folderPath)
+        .slice(loanRootPath.length)
+        .replace(/^\//, "");
+      return (
+        !!relativePath &&
+        normalizeTextForMatching(relativePath) === targetHint
+      );
+    });
+
+  const folderPath = matchedOption?.folderPath || exactFolderPath;
 
   return {
     folderPath,
@@ -1619,17 +1777,16 @@ const createSamePathUploadQueueItem = (
   structureRelativePath: string,
   folders: ILoanFolder[],
   automaticFolderTags: Partial<Record<TaxonomyCategory, ITaxonomyTag>>,
+  relativePaths: string[] = [],
 ): IUploadFileItem => {
+  // Keep original file name; separators only help parse loan# for path selection.
   const loanNumber = parseLoanNumberFromFileName(file.name, folders);
-  const prefixedName = loanNumber
-    ? buildSamePathPrefixedFileName(loanNumber, file.name)
-    : file.name;
 
   if (!structureRelativePath || !loanNumber) {
     return {
       id: createTemporaryUploadId(),
       file,
-      fileName: prefixedName,
+      fileName: file.name,
       pathKey: "",
       folderPath: "",
       sponsorId: loanNumber
@@ -1646,13 +1803,14 @@ const createSamePathUploadQueueItem = (
     loanNumber,
     structureRelativePath,
     folders,
+    relativePaths,
   );
 
   if (!destination) {
     return {
       id: createTemporaryUploadId(),
       file,
-      fileName: prefixedName,
+      fileName: file.name,
       pathKey: "",
       folderPath: "",
       sponsorId: null,
@@ -1670,7 +1828,7 @@ const createSamePathUploadQueueItem = (
   return {
     id: createTemporaryUploadId(),
     file,
-    fileName: prefixedName,
+    fileName: file.name,
     pathKey: destination.pathKey,
     folderPath: destination.folderPath,
     sponsorId: destination.sponsorId,
@@ -1685,15 +1843,14 @@ const remapSamePathUploadItems = (
   structureRelativePath: string,
   folders: ILoanFolder[],
   automaticFolderTags: Partial<Record<TaxonomyCategory, ITaxonomyTag>>,
+  relativePaths: string[] = [],
 ): IUploadFileItem[] => {
   if (!structureRelativePath) {
     return files.map((item) => {
       const loanNumber = parseLoanNumberFromFileName(item.file.name, folders);
       return {
         ...item,
-        fileName: loanNumber
-          ? buildSamePathPrefixedFileName(loanNumber, item.file.name)
-          : item.file.name,
+        fileName: item.file.name,
         pathKey: "",
         folderPath: "",
         sponsorId: loanNumber
@@ -1709,14 +1866,11 @@ const remapSamePathUploadItems = (
 
   return files.map((item) => {
     const loanNumber = parseLoanNumberFromFileName(item.file.name, folders);
-    const prefixedName = loanNumber
-      ? buildSamePathPrefixedFileName(loanNumber, item.file.name)
-      : item.file.name;
 
     if (!loanNumber) {
       return {
         ...item,
-        fileName: prefixedName,
+        fileName: item.file.name,
         pathKey: "",
         folderPath: "",
         sponsorId: null,
@@ -1730,12 +1884,13 @@ const remapSamePathUploadItems = (
       loanNumber,
       structureRelativePath,
       folders,
+      relativePaths,
     );
 
     if (!destination) {
       return {
         ...item,
-        fileName: prefixedName,
+        fileName: item.file.name,
         pathKey: "",
         folderPath: "",
         sponsorId: null,
@@ -1752,7 +1907,7 @@ const remapSamePathUploadItems = (
 
     return {
       ...item,
-      fileName: prefixedName,
+      fileName: item.file.name,
       pathKey: destination.pathKey,
       folderPath: destination.folderPath,
       sponsorId: destination.sponsorId,
@@ -1772,7 +1927,17 @@ const BulkUpload = (): React.ReactElement => {
     null,
   );
   const [loanFolders, setLoanFolders] = useState<ILoanFolder[]>([]);
-  const [pathOptions, setPathOptions] = useState<IPathOption[]>([]);
+  const [pathOptionsReady, setPathOptionsReady] = useState(false);
+  const [pathDropdownOptions, setPathDropdownOptions] = useState<
+    IPathDropdownOption[]
+  >([]);
+  const [loadingPathSubfolders, setLoadingPathSubfolders] = useState(false);
+  const [loadedLoanRootPaths, setLoadedLoanRootPaths] = useState<string[]>([]);
+  const loanSubfolderCacheRef = useRef<Map<string, IPathDropdownOption[]>>(
+    new Map(),
+  );
+  const loanSubfolderLoadingRef = useRef<Set<string>>(new Set());
+  const pathSearchDebounceRef = useRef<number | null>(null);
   const [tagTrees, setTagTrees] = useState<Record<TaxonomyCategory, TreeNode[]>>(
     {} as Record<TaxonomyCategory, TreeNode[]>,
   );
@@ -1811,9 +1976,155 @@ const BulkUpload = (): React.ReactElement => {
   tagFieldsRef.current = tagFields;
   tagTreesRef.current = tagTrees;
 
-  const pathDropdownOptions = useMemo(
-    () => pathOptions.map((o) => ({ label: o.label, value: o.key })),
-    [pathOptions],
+  const structureRelativePaths = useMemo(
+    () =>
+      flattenFolderStructureRelativePaths(
+        folderStructure as IFolderStructureNode[],
+      ),
+    [],
+  );
+
+  // Different Path: SharePoint loan numbers only; real SP subfolders load on demand.
+  useEffect(() => {
+    setPathDropdownOptions(buildLoanRootDropdownOptions(loanFolders));
+    loanSubfolderCacheRef.current = new Map();
+    loanSubfolderLoadingRef.current = new Set();
+    setLoadedLoanRootPaths([]);
+  }, [loanFolders]);
+
+  const mergePathDropdownOptions = useCallback(
+    (extraOptions: IPathDropdownOption[]): void => {
+      setPathDropdownOptions((previous) => {
+        const byValue = new Map(
+          previous.map((option) => [option.value, option] as const),
+        );
+        for (const option of extraOptions) {
+          byValue.set(option.value, option);
+        }
+        return Array.from(byValue.values()).sort((left, right) =>
+          left.label.localeCompare(right.label, undefined, {
+            sensitivity: "base",
+          }),
+        );
+      });
+    },
+    [],
+  );
+
+  // Load real SharePoint folders under selected/matched loans only (scoped = no 21k threshold).
+  const ensureLoanSubfoldersFromSharePoint = useCallback(
+    async (loans: ILoanFolder[]): Promise<void> => {
+      const uniqueLoans = loans.filter(
+        (loan, index, list) =>
+          !!loan?.name &&
+          list.findIndex((item) => item.name === loan.name) === index,
+      );
+      if (!uniqueLoans.length) return;
+
+      for (const loan of uniqueLoans) {
+        const cached = loanSubfolderCacheRef.current.get(loan.name);
+        if (cached) {
+          mergePathDropdownOptions(cached);
+        }
+      }
+
+      const loansToLoad = uniqueLoans.filter(
+        (loan) =>
+          !loanSubfolderCacheRef.current.has(loan.name) &&
+          !loanSubfolderLoadingRef.current.has(loan.name),
+      );
+      if (!loansToLoad.length) return;
+
+      setLoadingPathSubfolders(true);
+      try {
+        await Promise.all(
+          loansToLoad.map(async (loan) => {
+            loanSubfolderLoadingRef.current.add(loan.name);
+            try {
+              const subfolders =
+                await loadSharePointSubfolderOptionsForLoan(loan);
+              loanSubfolderCacheRef.current.set(loan.name, subfolders);
+              if (isMountedRef.current) {
+                mergePathDropdownOptions(subfolders);
+                setLoadedLoanRootPaths((previous) => {
+                  const root = normalizeSharePointPath(loan.fileRef);
+                  return previous.includes(root)
+                    ? previous
+                    : [...previous, root];
+                });
+              }
+            } catch (error) {
+              console.error(
+                `Failed to load SharePoint folders for ${loan.name}:`,
+                error,
+              );
+              // Cache empty so we do not hammer SharePoint on every click.
+              loanSubfolderCacheRef.current.set(loan.name, []);
+              if (isMountedRef.current) {
+                setLoadedLoanRootPaths((previous) => {
+                  const root = normalizeSharePointPath(loan.fileRef);
+                  return previous.includes(root)
+                    ? previous
+                    : [...previous, root];
+                });
+              }
+            } finally {
+              loanSubfolderLoadingRef.current.delete(loan.name);
+            }
+          }),
+        );
+      } finally {
+        if (isMountedRef.current) {
+          setLoadingPathSubfolders(loanSubfolderLoadingRef.current.size > 0);
+        }
+      }
+    },
+    [mergePathDropdownOptions],
+  );
+
+  const handlePathDropdownSearchChange = useCallback(
+    (searchText: string): void => {
+      if (pathSearchDebounceRef.current) {
+        window.clearTimeout(pathSearchDebounceRef.current);
+      }
+      const query = searchText.trim().toLowerCase();
+      if (!query) return;
+
+      pathSearchDebounceRef.current = window.setTimeout(() => {
+        const matchedLoans = loanFolders
+          .filter((loan) => loan.name.toLowerCase().includes(query))
+          .slice(0, 5);
+        void ensureLoanSubfoldersFromSharePoint(matchedLoans);
+      }, 200);
+    },
+    [loanFolders, ensureLoanSubfoldersFromSharePoint],
+  );
+
+  const handlePathDropdownOpen = useCallback(
+    (currentValue: string): void => {
+      const loan = currentValue
+        ? findLoanFolderForPath(currentValue, loanFolders)
+        : undefined;
+      if (loan) {
+        void ensureLoanSubfoldersFromSharePoint([loan]);
+      }
+    },
+    [loanFolders, ensureLoanSubfoldersFromSharePoint],
+  );
+
+  const handleRequestLoanSubfolders = useCallback(
+    (loanRootPath: string): void => {
+      const loan = findLoanFolderForPath(loanRootPath, loanFolders);
+      if (loan) {
+        void ensureLoanSubfoldersFromSharePoint([loan]);
+      }
+    },
+    [loanFolders, ensureLoanSubfoldersFromSharePoint],
+  );
+
+  const loanRootDropdownValues = useMemo(
+    () => buildLoanRootDropdownOptions(loanFolders).map((option) => option.value),
+    [loanFolders],
   );
 
   const folderStructureTree = useMemo(
@@ -1896,26 +2207,9 @@ const BulkUpload = (): React.ReactElement => {
             !shouldSkipFolderName(folder.name),
         );
 
-      const rootOptions: IPathOption[] = folders.map((folder) => ({
-        key: folder.fileRef,
-        label: folder.name,
-        loanNumber: folder.name,
-        folderPath: folder.fileRef,
-        sponsorId: folder.sponsorId ?? null,
-      }));
-      let options: IPathOption[] = rootOptions;
-
-      try {
-        options = await withSharePointRetry(() =>
-          loadFolderPathOptionsFromSharePoint(folders),
-        );
-      } catch (error) {
-        console.error("loadFolderPaths error:", error);
-      }
-
       if (!isMountedRef.current) return;
       setLoanFolders(folders);
-      setPathOptions(options);
+      setPathOptionsReady(true);
       setLoader(false);
 
       // Metadata is needed only after files are mapped, so load it in parallel
@@ -1953,7 +2247,7 @@ const BulkUpload = (): React.ReactElement => {
       console.error("loadLoanFolders error:", error);
       if (isMountedRef.current) {
         toastFunc("error", "Error", "Failed to load loan folders");
-        setPathOptions([]);
+        setPathOptionsReady(false);
         setMetadataLoading(false);
         setLoader(false);
       }
@@ -1970,26 +2264,36 @@ const BulkUpload = (): React.ReactElement => {
     };
   }, [initializeBulkUploadData]);
 
-  // Files
-  // Create upload item model from selected file.
-  const createUploadQueueItem = (file: File): IUploadFileItem => {
-    const pathKey = suggestFolderPathFromFileName(file.name, pathOptions);
-    const option = pathOptions.find((o) => o.key === pathKey);
-    const folderPath = option?.folderPath || "";
-    const tagCategory = determineTagCategoryFromFolderPath(folderPath);
-    const automaticTag = tagCategory
-      ? automaticFolderTags[tagCategory]
-      : undefined;
+  // Verify that a target folder path exists in SharePoint.
+  const doesFolderPathExist = async (folderPath: string): Promise<boolean> => {
+    const serverRelativePath = ensureServerRelativePath(folderPath);
+    if (!serverRelativePath) return false;
 
+    try {
+      const folder: any = await sp.web
+        .getFolderByServerRelativePath(serverRelativePath)
+        .select("Exists", "ServerRelativeUrl")();
+      return (
+        folder?.Exists !== false &&
+        !!String(folder?.ServerRelativeUrl || "").trim()
+      );
+    } catch {
+      return false;
+    }
+  };
+
+  // Different Path: no automatic path from file name — user selects path only.
+  // Loan number + subfolder come from the selected path for upload.
+  const createUploadQueueItem = (file: File): IUploadFileItem => {
     return {
       id: createTemporaryUploadId(),
       file,
       fileName: file.name,
-      pathKey,
-      folderPath,
-      sponsorId: option?.sponsorId ?? null,
-      tagCategory,
-      tags: automaticTag ? [{ ...automaticTag }] : [],
+      pathKey: "",
+      folderPath: "",
+      sponsorId: null,
+      tagCategory: null,
+      tags: [],
       pathVerified: false,
     };
   };
@@ -2008,7 +2312,7 @@ const BulkUpload = (): React.ReactElement => {
         );
         return;
       }
-    } else if (!pathOptions.length) {
+    } else if (!pathOptionsReady || !loanFolders.length) {
       toastFunc(
         "warn",
         "Warning",
@@ -2052,6 +2356,7 @@ const BulkUpload = (): React.ReactElement => {
               samePathFolderKey,
               loanFolders,
               automaticFolderTags,
+              structureRelativePaths,
             )
           : createUploadQueueItem(file);
 
@@ -2086,7 +2391,95 @@ const BulkUpload = (): React.ReactElement => {
 
     if (!accepted.length) return;
 
-    setUploadFiles((prev) => [...prev, ...accepted]);
+    setUploadFiles((prev) => {
+      const combined = [...prev, ...accepted];
+      if (uploadPathMode === "same" && samePathFolderKey) {
+        // Validate loan# + selected subfolder immediately for newly added files.
+        window.setTimeout(() => {
+          void (async () => {
+            const mappedFiles = combined.filter((item) => !!item.folderPath);
+            if (!mappedFiles.length) return;
+
+            setVerifyingPaths(true);
+            try {
+              const uniquePaths = Array.from(
+                new Set(
+                  mappedFiles
+                    .map((item) => ensureServerRelativePath(item.folderPath))
+                    .filter((path) => !!path),
+                ),
+              );
+
+              const pathResults = await Promise.all(
+                uniquePaths.map(async (path) => ({
+                  path,
+                  verified: await doesFolderPathExist(path),
+                })),
+              );
+
+              if (!isMountedRef.current) return;
+
+              const failedPaths = pathResults
+                .filter((result) => !result.verified)
+                .map((result) => result.path);
+              const verifiedMap = new Map(
+                pathResults.map((result) => [result.path, result.verified]),
+              );
+
+              setUploadFiles((current) =>
+                current.map((item) => {
+                  const normalizedPath = ensureServerRelativePath(
+                    item.folderPath,
+                  );
+                  return {
+                    ...item,
+                    pathVerified: normalizedPath
+                      ? !!verifiedMap.get(normalizedPath)
+                      : item.pathVerified,
+                  };
+                }),
+              );
+
+              setInvalidFolderPathFileIds(
+                mappedFiles
+                  .filter((item) => {
+                    const normalizedPath = ensureServerRelativePath(
+                      item.folderPath,
+                    );
+                    return (
+                      normalizedPath && failedPaths.includes(normalizedPath)
+                    );
+                  })
+                  .map((item) => item.id),
+              );
+
+              if (failedPaths.length) {
+                const labels = Array.from(
+                  new Set(
+                    failedPaths.map((folderPath) =>
+                      formatSamePathFromFolderPath(folderPath, loanFolders),
+                    ),
+                  ),
+                ).slice(0, 5);
+
+                toastFunc(
+                  "error",
+                  "Folder does not exist",
+                  labels.length === 1
+                    ? `Subfolder does not exist under this loan number: ${labels[0]}. Create this folder in SharePoint and try again.`
+                    : `These loan subfolders do not exist in SharePoint: ${labels.join(", ")}. Please create the folders and try again.`,
+                );
+              }
+            } finally {
+              if (isMountedRef.current) {
+                setVerifyingPaths(false);
+              }
+            }
+          })();
+        }, 0);
+      }
+      return combined;
+    });
     setDuplicatePathFileIds([]);
   };
 
@@ -2110,7 +2503,11 @@ const BulkUpload = (): React.ReactElement => {
   // Path
   // Update file path mapping and reset path verification.
   const updateUploadDestination = (id: string, pathKey: string): void => {
-    const option = pathOptions.find((o) => o.key === pathKey);
+    const option = resolvePathOption(
+      pathKey,
+      loanFolders,
+      structureRelativePaths,
+    );
     const folderPath = normalizeSharePointPath(
       option?.folderPath || pathKey || "",
     );
@@ -2239,6 +2636,10 @@ const BulkUpload = (): React.ReactElement => {
     setInvalidFolderPathFileIds([]);
     setBulkTagCategory(null);
     setBulkTagTermIds([]);
+    setVerifyingPaths(false);
+    if (fileInputRef.current) {
+      fileInputRef.current.value = "";
+    }
   };
 
   const resetWizardToStart = (): void => {
@@ -2249,15 +2650,21 @@ const BulkUpload = (): React.ReactElement => {
     setActiveStep(1);
   };
 
+  // Back from file mapping: drop uploaded files so mode re-entry starts clean.
+  const goBackToPathModeStep = (): void => {
+    clearUploadQueue();
+    setSamePathFolderKey("");
+    setSamePathExpandedKeys({});
+    setUploadPathMode(null);
+    setActiveStep(1);
+  };
+
   const handleUploadPathModeChange = (mode: BulkUploadPathMode): void => {
-    if (uploadPathMode && mode !== uploadPathMode && uploadFiles.length) {
-      clearUploadQueue();
-    }
+    // Always clear prior upload data when choosing Same/Different Path.
+    clearUploadQueue();
+    setSamePathFolderKey("");
+    setSamePathExpandedKeys({});
     setUploadPathMode(mode);
-    if (mode === "different") {
-      setSamePathFolderKey("");
-      setSamePathExpandedKeys({});
-    }
   };
 
   const handleSamePathFolderSelect = useCallback(
@@ -2276,12 +2683,87 @@ const BulkUpload = (): React.ReactElement => {
         structureRelativePath,
         loanFolders,
         automaticFolderTags,
+        structureRelativePaths,
       );
       setUploadFiles(next);
       setPathErrorFileIds([]);
       setDuplicatePathFileIds(getDuplicateSamePathFileIds(next));
+
+      // Immediately check loan# + selected subfolder exists in SharePoint.
+      void (async () => {
+        const mappedFiles = next.filter((item) => !!item.folderPath);
+        if (!mappedFiles.length) return;
+
+        setVerifyingPaths(true);
+        try {
+          const uniquePaths = Array.from(
+            new Set(
+              mappedFiles
+                .map((item) => ensureServerRelativePath(item.folderPath))
+                .filter((path) => !!path),
+            ),
+          );
+
+          const pathResults = await Promise.all(
+            uniquePaths.map(async (path) => ({
+              path,
+              verified: await doesFolderPathExist(path),
+            })),
+          );
+
+          if (!isMountedRef.current) return;
+
+          const failedPaths = pathResults
+            .filter((result) => !result.verified)
+            .map((result) => result.path);
+          const verifiedMap = new Map(
+            pathResults.map((result) => [result.path, result.verified]),
+          );
+
+          setUploadFiles((prev) =>
+            prev.map((item) => {
+              const normalizedPath = ensureServerRelativePath(item.folderPath);
+              return {
+                ...item,
+                pathVerified: !!verifiedMap.get(normalizedPath),
+              };
+            }),
+          );
+
+          const invalidIds = mappedFiles
+            .filter((item) => {
+              const normalizedPath = ensureServerRelativePath(item.folderPath);
+              return normalizedPath && failedPaths.includes(normalizedPath);
+            })
+            .map((item) => item.id);
+
+          setInvalidFolderPathFileIds(invalidIds);
+
+          if (failedPaths.length) {
+            const labels = Array.from(
+              new Set(
+                failedPaths.map((folderPath) =>
+                  formatSamePathFromFolderPath(folderPath, loanFolders),
+                ),
+              ),
+            ).slice(0, 5);
+
+            toastFunc(
+              "error",
+              "Folder does not exist",
+              labels.length === 1
+                ? `Subfolder does not exist under this loan number: ${labels[0]}. Create this folder in SharePoint and try again.`
+                : `These loan subfolders do not exist in SharePoint: ${labels.join(", ")}. Please create the folders and try again.`,
+            );
+          }
+        } finally {
+          if (isMountedRef.current) {
+            setVerifyingPaths(false);
+          }
+        }
+      })();
     },
-    [automaticFolderTags, loanFolders, uploadFiles],
+    [automaticFolderTags, loanFolders, structureRelativePaths, uploadFiles],
   );
 
   const resolveSamePathSelectionKey = (
@@ -2373,28 +2855,9 @@ const BulkUpload = (): React.ReactElement => {
     }
 
     return (
-      pathOptions.find((option) =>
-        areSharePointPathsEqual(option.key, folderPath),
-      )?.label || formatFolderPathLabel(folderPath, loanFolders)
+      resolvePathOption(folderPath, loanFolders, structureRelativePaths)
+        ?.label || formatFolderPathLabel(folderPath, loanFolders)
     );
-  };
-
-  // Verify that a target folder path exists in SharePoint.
-  const doesFolderPathExist = async (folderPath: string): Promise<boolean> => {
-    const serverRelativePath = ensureServerRelativePath(folderPath);
-    if (!serverRelativePath) return false;
-
-    try {
-      const folder: any = await sp.web
-        .getFolderByServerRelativePath(serverRelativePath)
-        .select("Exists", "ServerRelativeUrl")();
-      return (
-        folder?.Exists !== false &&
-        !!String(folder?.ServerRelativeUrl || "").trim()
-      );
-    } catch {
-      return false;
-    }
   };
 
   // Verify all selected folder paths before tags/submit.
@@ -2466,7 +2929,7 @@ const BulkUpload = (): React.ReactElement => {
       toastFunc(
         "error",
         "Folder does not exist",
-        "This path is not in the SharePoint library. Please create the folder and try again.",
+        "This subfolder does not exist under the loan number in SharePoint. Please create the folder and try again.",
       );
       return;
     }
@@ -2475,8 +2938,8 @@ const BulkUpload = (): React.ReactElement => {
       "error",
       "Folder does not exist",
       labels.length === 1
-        ? `Folder does not exist: ${labels[0]}. This path is not in the SharePoint library. Please create the folder and try again.`
-        : `The following folders do not exist in the SharePoint library: ${labels.join(", ")}. Please create the folders and try again.`,
+        ? `Subfolder does not exist under this loan number: ${labels[0]}. Create this folder in SharePoint and try again.`
+        : `These loan subfolders do not exist in SharePoint: ${labels.join(", ")}. Please create the folders and try again.`,
     );
   };
 
@@ -2540,13 +3003,39 @@ const BulkUpload = (): React.ReactElement => {
         setPathErrorFileIds(missingIds);
         setDuplicatePathFileIds([]);
 
-        toastFunc(
-          "warn",
-          "Loan number required",
-          missingLoanFiles.length === 1
-            ? `"${missingLoanFiles[0].file.name}" must start with a valid loan number followed by an underscore (e.g. 3000101_Appraisal.pdf).`
-            : `${missingLoanFiles.length} files are missing a valid loan number prefix. Use format: {loanNumber}_{fileName}.`,
+        const unknownLoanFiles = missingLoanFiles.filter((file) =>
+          !!extractLoanNumberCandidateFromFileName(file.file.name),
         );
+        const formatInvalidFiles = missingLoanFiles.filter(
+          (file) => !extractLoanNumberCandidateFromFileName(file.file.name),
+        );
+
+        if (unknownLoanFiles.length && !formatInvalidFiles.length) {
+          const sample = extractLoanNumberCandidateFromFileName(
+            unknownLoanFiles[0].file.name,
+          );
+          toastFunc(
+            "error",
+            "Loan number not found",
+            unknownLoanFiles.length === 1
+              ? `Loan number "${sample}" does not exist in SharePoint. Please use a loan number from the library.`
+              : `${unknownLoanFiles.length} files use loan numbers that do not exist in SharePoint (e.g. "${sample}").`,
+          );
+        } else if (formatInvalidFiles.length && !unknownLoanFiles.length) {
+          toastFunc(
+            "warn",
+            "Loan number required",
+            formatInvalidFiles.length === 1
+              ? `"${formatInvalidFiles[0].file.name}" must start with a loan number, then a space, hyphen, or underscore.`
+              : `${formatInvalidFiles.length} files are missing a loan number prefix.`,
+          );
+        } else {
+          toastFunc(
+            "error",
+            "Loan number error",
+            `${unknownLoanFiles.length} file(s) have a loan number not in SharePoint, and ${formatInvalidFiles.length} file(s) have an invalid file name format.`,
+          );
+        }
 
         window.setTimeout(() => {
           const firstErrorCard = fileGridScrollRef.current?.querySelector(
@@ -2656,23 +3145,6 @@ const BulkUpload = (): React.ReactElement => {
     return true;
   };
 
-  // Validate
-  // Validate tag assignments before review step.
-  const validateTagAssignmentStep = (): boolean => {
-    const missingTag = uploadFiles.some(
-      (file) => file.tagCategory && !file.tags.length,
-    );
-    if (missingTag) {
-      toastFunc(
-        "warn",
-        "Warning",
-        "Select at least one tag for each file that has a category assigned",
-      );
-      return false;
-    }
-    return true;
-  };
-
   // Validate all requirements before showing the upload progress popup.
   const validateBeforeSubmit = async (): Promise<boolean> => {
     if (!uploadFiles.length) {
@@ -2684,12 +3156,8 @@ const BulkUpload = (): React.ReactElement => {
       return false;
     }
 
-    // Path existence check runs first before tags and upload popup.
+    // Path existence check runs first before upload popup.
     if (!(await verifyFolderPathsFirst())) {
-      return false;
-    }
-
-    if (!validateTagAssignmentStep()) {
       return false;
     }
 
@@ -2721,9 +3189,9 @@ const BulkUpload = (): React.ReactElement => {
   };
 
   // Steps
-  // Move from tag step to review step after validation.
+  // Move from tag step to review step (tags are optional).
   const navigateToReviewStep = async (): Promise<void> => {
-    if (!validateTagAssignmentStep() || verifyingPaths) return;
+    if (verifyingPaths) return;
 
     setVerifyingPaths(true);
     try {
@@ -2894,9 +3362,8 @@ const BulkUpload = (): React.ReactElement => {
   };
 
   const allPathsVerified = uploadFiles.every((f) => f.pathVerified);
-  const allTagsAssigned = uploadFiles.every(
-    (file) => !file.tagCategory || file.tags.length > 0,
-  );
+  const taggedFileCount = uploadFiles.filter((file) => file.tags.length > 0)
+    .length;
 
   const renderSubmitProgress = (): React.ReactElement | null => {
     if (!uploadProgress) return null;
@@ -2906,7 +3373,9 @@ const BulkUpload = (): React.ReactElement => {
       : 0;
     const isComplete = uploadProgress.phase === "complete";
 
-    return (
+    if (typeof document === "undefined") return null;
+
+    return createPortal(
       <div className={styles.submitOverlay} role="dialog" aria-modal="true">
         <div className={styles.submitProgressCard}>
           <div className={styles.submitProgressHeader}>
@@ -2970,7 +3439,8 @@ const BulkUpload = (): React.ReactElement => {
               : "Please keep this page open until the upload finishes."}
           </p>
         </div>
-      </div>
+      </div>,
+      document.body,
     );
   };
 
@@ -3035,73 +3505,80 @@ const BulkUpload = (): React.ReactElement => {
               </span>
             </div>
           )}
-          <div className={styles.fileGrid}>
-          {uploadFiles.map((item) => {
-            const hasPathError = pathErrorFileIds.includes(item.id);
-            const hasDuplicatePathError = duplicatePathFileIds.includes(
-              item.id,
-            );
-            const hasMappingError = hasPathError || hasDuplicatePathError;
-            return (
-            <div
-              key={item.id}
-              data-file-id={item.id}
-              className={`${styles.fileCard} ${
-                hasMappingError ? styles.fileCardPathError : ""
-              }`}
-            >
-              <button
-                type="button"
-                className={styles.removeBtn}
-                onClick={() => removeFileFromUploadQueue(item.id)}
-                aria-label="Remove file"
-              >
-                <i className="pi pi-times" />
-              </button>
-              <div className={styles.fileCardHeader}>
-                <i
-                  className={`${getFileIconClassName(item.fileName)} ${styles.fileTypeIcon}`}
-                />
-                <span className={styles.fileName} title={item.fileName}>
-                  {item.fileName}
-                </span>
-                {hasPathError && (
-                  <span className={styles.pathErrorBadge}>Path needed</span>
-                )}
-                {hasDuplicatePathError && (
-                  <span className={styles.pathErrorBadge}>Duplicate</span>
-                )}
-              </div>
-              <label
-                className={`${styles.fieldLabel} ${
-                  hasMappingError ? styles.fieldLabelError : ""
-                }`}
-              >
-                Path / Location {hasMappingError ? "*" : ""}
-              </label>
-              <UploadPathDropdown
-                value={item.pathKey}
-                options={pathDropdownOptions}
-                hasError={hasMappingError}
-                disabled={!pathDropdownOptions.length}
-                onChange={(pathKey) => updateUploadDestination(item.id, pathKey)}
-              />
-              {hasPathError && (
-                <div className={styles.pathErrorMessage}>
-                  <i className="pi pi-info-circle" />
-                  Please select a folder path for this file
-                </div>
-              )}
-              {hasDuplicatePathError && (
-                <div className={styles.pathErrorMessage}>
-                  <i className="pi pi-info-circle" />
-                  Same file is already mapped to this folder — change path
-                  or remove duplicate
-                </div>
-              )}
+          <div className={styles.fileMapTable}>
+            <div className={styles.fileMapHeader}>
+              <span>File</span>
+              <span>Path / Location</span>
+              <span>Status</span>
+              <span />
             </div>
-            );
-          })}
+            {uploadFiles.map((item) => {
+              const hasPathError = pathErrorFileIds.includes(item.id);
+              const hasDuplicatePathError = duplicatePathFileIds.includes(
+                item.id,
+              );
+              const hasMappingError = hasPathError || hasDuplicatePathError;
+              return (
+                <div
+                  key={item.id}
+                  data-file-id={item.id}
+                  className={`${styles.fileMapRow} ${
+                    hasMappingError ? styles.fileMapRowError : ""
+                  }`}
+                >
+                  <div className={styles.fileMapFile}>
+                    <i
+                      className={`${getFileIconClassName(item.fileName)} ${styles.fileTypeIcon}`}
+                    />
+                    <span className={styles.fileName} title={item.fileName}>
+                      {item.fileName}
+                    </span>
+                  </div>
+
+                  <div className={styles.fileMapPath}>
+                    <UploadPathDropdown
+                      value={item.pathKey}
+                      options={pathDropdownOptions}
+                      loanRootValues={loanRootDropdownValues}
+                      loadedLoanRootValues={loadedLoanRootPaths}
+                      hasError={hasMappingError}
+                      disabled={!pathDropdownOptions.length}
+                      loadingSubfolders={loadingPathSubfolders}
+                      onSearchChange={handlePathDropdownSearchChange}
+                      onOpen={handlePathDropdownOpen}
+                      onRequestLoanSubfolders={handleRequestLoanSubfolders}
+                      onChange={(pathKey) =>
+                        updateUploadDestination(item.id, pathKey)
+                      }
+                    />
+                  </div>
+
+                  <div className={styles.fileMapStatus}>
+                    {hasPathError && (
+                      <span className={styles.pathErrorBadge}>Path needed</span>
+                    )}
+                    {hasDuplicatePathError && (
+                      <span className={styles.pathErrorBadge}>Duplicate</span>
+                    )}
+                    {!hasMappingError && item.pathKey && (
+                      <span className={styles.fileMapOkBadge}>Ready</span>
+                    )}
+                  </div>
+
+                  <div className={styles.fileMapActions}>
+                    <button
+                      type="button"
+                      className={styles.removeBtn}
+                      onClick={() => removeFileFromUploadQueue(item.id)}
+                      aria-label="Remove file"
+                      title="Remove"
+                    >
+                      <i className="pi pi-times" />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
           </div>
         </div>
       )}
@@ -3111,7 +3588,7 @@ const BulkUpload = (): React.ReactElement => {
           label="← Back"
           outlined
           className={styles.backBtn}
-          onClick={() => setActiveStep(1)}
+          onClick={goBackToPathModeStep}
         />
         {uploadFiles.length > 0 && (
           <Button
@@ -3134,73 +3611,12 @@ const BulkUpload = (): React.ReactElement => {
 
   const renderSamePathUploadStep = (): React.ReactElement => (
     <>
-      <div
-        className={`${styles.uploadArea} ${isDragOver ? styles.dragOver : ""}`}
-        onDragOver={(e) => {
-          e.preventDefault();
-          setIsDragOver(true);
-        }}
-        onDragLeave={() => setIsDragOver(false)}
-        onDrop={handleDrop}
-        onClick={() => fileInputRef.current?.click()}
-        role="button"
-        tabIndex={0}
-        onKeyDown={(e) => {
-          if (e.key === "Enter" || e.key === " ") {
-            fileInputRef.current?.click();
-          }
-        }}
-      >
-        <i className={`pi pi-upload ${styles.uploadIcon}`} />
-        <div className={styles.uploadTitle}>
-          Click or drag files here to upload
-        </div>
-        <div className={styles.uploadText}>
-          Supports up to {MAX_FILES} files — file names must use{" "}
-          {"{loanNumber}_{fileName}"} (e.g. 3031101_Appraisal.pdf)
-        </div>
-        <input
-          ref={fileInputRef}
-          type="file"
-          multiple
-          className={styles.hiddenInput}
-          onChange={handleFileSelect}
-        />
-      </div>
-
-      <div className={styles.samePathLayout}>
-        <div className={styles.samePathPanel}>
-          <p className={styles.copyMoveSectionLabel}>Select Folder Path</p>
+      <div className={styles.samePathStep}>
+        <div className={styles.samePathFilesColumn}>
+          <p className={styles.copyMoveSectionLabel}>Uploaded Files</p>
           <p className={styles.copyMoveHint}>
-            One folder path applies to all files. Each file&apos;s loan number
-            is read from its file name.
+            Files show here with loan number and destination path.
           </p>
-          {samePathUploadPreview && (
-            <div className={styles.samePathPreview}>
-              <div>
-                <strong>Upload Path:</strong> {samePathUploadPreview}
-              </div>
-              <div>
-                <strong>File Name:</strong> {"{loanNumber}_<original-file-name>"}
-              </div>
-            </div>
-          )}
-          <div className={styles.copyMoveTreePanel}>
-            <Tree
-              value={folderStructureTree}
-              expandedKeys={samePathExpandedKeys}
-              onToggle={handleSamePathToggle}
-              selectionMode="single"
-              selectionKeys={samePathSelectionKeys}
-              onSelectionChange={handleSamePathSelectionChange}
-              metaKeySelection={false}
-              nodeTemplate={renderSamePathFolderNode}
-              className={styles.copyMoveTree}
-            />
-          </div>
-        </div>
-
-        <div className={styles.samePathPanel}>
           {uploadFiles.length > 0 ? (
             <div className={styles.fileGridScroll} ref={fileGridScrollRef}>
               {!samePathFolderKey && (
@@ -3219,14 +3635,31 @@ const BulkUpload = (): React.ReactElement => {
                     loanFolders,
                     samePathFolderKey,
                     invalidFolderPathFileIds,
+                  ) === "loan_not_in_backend",
+              ) && (
+                <div className={styles.pathValidationBanner} role="alert">
+                  <i className="pi pi-exclamation-circle" />
+                  <span>
+                    One or more file names use a loan number that does not exist
+                    in SharePoint. Use a loan number from the library.
+                  </span>
+                </div>
+              )}
+              {uploadFiles.some(
+                (file) =>
+                  getSamePathFileIssue(
+                    file,
+                    loanFolders,
+                    samePathFolderKey,
+                    invalidFolderPathFileIds,
                   ) === "missing_loan_number",
               ) && (
                 <div className={styles.pathValidationBanner} role="alert">
                   <i className="pi pi-exclamation-circle" />
                   <span>
-                    One or more files are missing a valid loan number prefix.
-                    Use format: {"{loanNumber}_{fileName}"} (e.g.
-                    3000101_Appraisal.pdf).
+                    One or more files are missing a loan number prefix. Start
+                    the file name with a loan number, then a space, hyphen, or
+                    underscore.
                   </span>
                 </div>
               )}
@@ -3259,8 +3692,8 @@ const BulkUpload = (): React.ReactElement => {
                 <div className={styles.pathValidationBanner} role="alert">
                   <i className="pi pi-exclamation-circle" />
                   <span>
-                    The selected path does not exist in SharePoint. Please create
-                    the folder and try again.
+                    Selected subfolder does not exist under one or more loan
+                    numbers in SharePoint. Create the folder and try again.
                   </span>
                 </div>
               )}
@@ -3273,12 +3706,23 @@ const BulkUpload = (): React.ReactElement => {
                   </span>
                 </div>
               )}
-              <div className={styles.fileGrid}>
+              <div className={styles.fileMapTable}>
+                <div
+                  className={`${styles.fileMapHeader} ${styles.fileMapHeaderPathOnly}`}
+                >
+                  <span>File</span>
+                  <span>Destination</span>
+                  <span>Status</span>
+                  <span />
+                </div>
                 {uploadFiles.map((item) => {
                   const loanNumber = parseLoanNumberFromFileName(
                     item.file.name,
                     loanFolders,
                   );
+                  const loanCandidate =
+                    loanNumber ||
+                    extractLoanNumberCandidateFromFileName(item.file.name);
                   const fileIssue = getSamePathFileIssue(
                     item,
                     loanFolders,
@@ -3296,9 +3740,11 @@ const BulkUpload = (): React.ReactElement => {
                           loanNumber,
                           samePathFolderKey,
                         )
-                      : loanNumber
-                        ? "Select a folder path"
-                        : "Loan number not found in file name";
+                      : fileIssue === "loan_not_in_backend" && loanCandidate
+                        ? `Loan ${loanCandidate} not in SharePoint`
+                        : loanNumber
+                          ? "Select a folder path"
+                          : "Loan number not found in file name";
                   const issueMessage = fileIssue
                     ? getSamePathFileIssueMessage(
                         fileIssue,
@@ -3306,32 +3752,49 @@ const BulkUpload = (): React.ReactElement => {
                         samePathFolderKey,
                         item.folderPath,
                         loanFolders,
+                        item.file.name,
                       )
                     : "";
+                  const isPathPlaceholder =
+                    !item.folderPath &&
+                    (!loanNumber || !samePathFolderKey);
 
                   return (
                     <div
                       key={item.id}
                       data-file-id={item.id}
-                      className={`${styles.fileCard} ${
-                        hasMappingError ? styles.fileCardPathError : ""
+                      className={`${styles.fileMapRow} ${styles.fileMapRowPathOnly} ${
+                        hasMappingError ? styles.fileMapRowError : ""
                       }`}
                     >
-                      <button
-                        type="button"
-                        className={styles.removeBtn}
-                        onClick={() => removeFileFromUploadQueue(item.id)}
-                        aria-label="Remove file"
-                      >
-                        <i className="pi pi-times" />
-                      </button>
-                      <div className={styles.fileCardHeader}>
+                      <div className={styles.fileMapFile}>
                         <i
                           className={`${getFileIconClassName(item.fileName)} ${styles.fileTypeIcon}`}
                         />
                         <span className={styles.fileName} title={item.fileName}>
                           {item.fileName}
                         </span>
+                      </div>
+
+                      <div className={styles.fileMapPath}>
+                        <div
+                          className={`${styles.fileMapResolvedPath} ${
+                            isPathPlaceholder
+                              ? styles.fileMapResolvedPathMuted
+                              : ""
+                          }`}
+                          title={issueMessage || resolvedPath}
+                        >
+                          {resolvedPath}
+                        </div>
+                      </div>
+
+                      <div className={styles.fileMapStatus}>
+                        {fileIssue === "loan_not_in_backend" && (
+                          <span className={styles.pathErrorBadge}>
+                            Loan not in SharePoint
+                          </span>
+                        )}
                         {fileIssue === "missing_loan_number" && (
                           <span className={styles.pathErrorBadge}>
                             Loan needed
@@ -3349,29 +3812,38 @@ const BulkUpload = (): React.ReactElement => {
                         )}
                         {fileIssue === "folder_not_in_sharepoint" && (
                           <span className={styles.pathErrorBadge}>
-                            Folder missing
+                            No backend subfolder
                           </span>
                         )}
                         {hasDuplicatePathError && (
                           <span className={styles.pathErrorBadge}>Duplicate</span>
                         )}
+                        {verifyingPaths &&
+                          !fileIssue &&
+                          !hasDuplicatePathError &&
+                          !!item.folderPath && (
+                          <span className={styles.pathErrorBadge}>
+                            Checking…
+                          </span>
+                        )}
+                        {!hasMappingError &&
+                          !verifyingPaths &&
+                          item.folderPath && (
+                          <span className={styles.fileMapOkBadge}>Ready</span>
+                        )}
                       </div>
-                      <div className={styles.reviewPath} title={resolvedPath}>
-                        {resolvedPath}
+
+                      <div className={styles.fileMapActions}>
+                        <button
+                          type="button"
+                          className={styles.removeBtn}
+                          onClick={() => removeFileFromUploadQueue(item.id)}
+                          aria-label="Remove file"
+                          title="Remove"
+                        >
+                          <i className="pi pi-times" />
+                        </button>
                       </div>
-                      {issueMessage && (
-                        <div className={styles.pathErrorMessage}>
-                          <i className="pi pi-info-circle" />
-                          {issueMessage}
-                        </div>
-                      )}
-                      {hasDuplicatePathError && (
-                        <div className={styles.pathErrorMessage}>
-                          <i className="pi pi-info-circle" />
-                          Same file is already queued for this folder — remove
-                          duplicate
-                        </div>
-                      )}
                     </div>
                   );
                 })}
@@ -3383,6 +3855,79 @@ const BulkUpload = (): React.ReactElement => {
             </div>
           )}
         </div>
+
+        <div className={styles.samePathControlsColumn}>
+          <div
+            className={`${styles.uploadArea} ${styles.uploadAreaNarrow} ${
+              isDragOver ? styles.dragOver : ""
+            }`}
+            onDragOver={(e) => {
+              e.preventDefault();
+              setIsDragOver(true);
+            }}
+            onDragLeave={() => setIsDragOver(false)}
+            onDrop={handleDrop}
+            onClick={() => fileInputRef.current?.click()}
+            role="button"
+            tabIndex={0}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                fileInputRef.current?.click();
+              }
+            }}
+          >
+            <i className={`pi pi-upload ${styles.uploadIcon}`} />
+            <div className={styles.uploadAreaNarrowBody}>
+              <div className={styles.uploadTitle}>
+                Click or drag files here to upload
+              </div>
+              <div className={styles.uploadText}>
+                Supports up to {MAX_FILES} files — start the file name with a
+                loan number, then a space, hyphen, or underscore (e.g.
+                3031101_Appraisal.pdf, 3031101 Appraisal.pdf, or
+                3031101-Appraisal.pdf)
+              </div>
+            </div>
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              className={styles.hiddenInput}
+              onChange={handleFileSelect}
+            />
+          </div>
+
+          <div className={styles.samePathFolderPanel}>
+            <p className={styles.copyMoveSectionLabel}>Select Folder Path</p>
+            <p className={styles.copyMoveHint}>
+              One folder path applies to all files. Each file&apos;s loan number
+              is read from its file name.
+            </p>
+            {samePathUploadPreview && (
+              <div className={styles.samePathPreview}>
+                <div>
+                  <strong>Upload Path:</strong> {samePathUploadPreview}
+                </div>
+                <div>
+                  <strong>File Name:</strong> original file name (unchanged)
+                </div>
+              </div>
+            )}
+            <div className={styles.copyMoveTreePanel}>
+              <Tree
+                value={folderStructureTree}
+                expandedKeys={samePathExpandedKeys}
+                onToggle={handleSamePathToggle}
+                selectionMode="single"
+                selectionKeys={samePathSelectionKeys}
+                onSelectionChange={handleSamePathSelectionChange}
+                metaKeySelection={false}
+                nodeTemplate={renderSamePathFolderNode}
+                className={styles.copyMoveTree}
+              />
+            </div>
+          </div>
+        </div>
       </div>
 
       <div className={styles.stepFooter}>
@@ -3390,7 +3935,7 @@ const BulkUpload = (): React.ReactElement => {
           label="← Back"
           outlined
           className={styles.backBtn}
-          onClick={() => setActiveStep(1)}
+          onClick={goBackToPathModeStep}
         />
         {uploadFiles.length > 0 && (
           <Button
@@ -3416,7 +3961,7 @@ const BulkUpload = (): React.ReactElement => {
       {renderSubmitProgress()}
 
       <div className={styles.stepper}>
-        {renderStepIndicator(1, "Upload Path")}
+        {renderStepIndicator(1, "Upload Files")}
         <div className={styles.connector} />
         {renderStepIndicator(2, "Select & Map Files")}
         <div className={styles.connector} />
@@ -3431,9 +3976,6 @@ const BulkUpload = (): React.ReactElement => {
           <div className={styles.pathModeSection}>
             <div className={styles.pathModeHeader}>
               <h3 className={styles.pathModeTitle}>How would you like to upload?</h3>
-              <p className={styles.pathModeHint}>
-                Choose the upload workflow that fits your files.
-              </p>
             </div>
 
             <div className={styles.pathModeOptions} role="radiogroup" aria-label="Upload path type">
@@ -3648,7 +4190,9 @@ const BulkUpload = (): React.ReactElement => {
               <span className={styles.reviewStatus}>
                 {allPathsVerified ? "All paths verified" : "Paths pending"}
                 {" • "}
-                {allTagsAssigned ? "Tags assigned" : "Tags pending"}
+                {taggedFileCount > 0
+                  ? `${taggedFileCount} file${taggedFileCount !== 1 ? "s" : ""} tagged`
+                  : "Tags optional"}
               </span>
             </div>
 
